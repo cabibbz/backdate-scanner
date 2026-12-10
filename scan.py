@@ -803,6 +803,20 @@ def fetch_activity_prioritized(name, default_branch):
                     def_count += 1
                 fps.append(entry)
 
+    def _trunc_boundary(evs, is_trunc):
+        if not is_trunc:
+            return None
+        times = [ts(e["timestamp"]) for e in (evs or []) if e.get("timestamp")]
+        return max(times) if times else 0.0
+
+    trunc_bounds = [
+        b for b in (
+            _trunc_boundary(pushes_def, pushes_def_trunc),
+            _trunc_boundary(pr_merges_def, pr_merges_trunc),
+            _trunc_boundary(mq_merges_def, mq_merges_trunc),
+        )
+        if b is not None
+    ]
     meta = {
         "fps_def_count": def_count,
         "fps_def_truncated": fps_def_trunc,
@@ -810,7 +824,8 @@ def fetch_activity_prioritized(name, default_branch):
         "pushes_def_truncated": pushes_def_trunc,
         "pr_merges_def_truncated": pr_merges_trunc,
         "mq_merges_def_truncated": mq_merges_trunc,
-        "deliveries_def_truncated": bool(pushes_def_trunc or pr_merges_trunc or mq_merges_trunc),
+        "deliveries_def_truncated": bool(trunc_bounds),
+        "deliveries_trunc_boundary": min(trunc_bounds) if trunc_bounds else None,
         "raw_def_befores": raw_def_befores,
     }
     return fps, (dels or []), (cres or []), def_deliveries, (first_logged or []), meta
@@ -1921,13 +1936,16 @@ def _first_parent_or_new_root(graph, tip, added):
 
 
 def _stale_default_arrival(name, branch, head, commits, creations, pushes, observed, inherited,
-                           prs, releases, notes, no_data, deliveries_truncated=False):
+                           prs, releases, notes, no_data, deliveries_truncated=False,
+                           trunc_boundary=None):
     """Find a stale delivery using pinned Git history and times observed on the default ref.
     Returns (stale_note_or_None, cap_note_or_None).
     - stale_note: committer-date staleness (>30d) -> drives UNSUPPORTED.
     - cap_note: author-date staleness (>30d), side-branch exemption excused a commit, or
       unread truncated default-ref deliveries exist -> never accuses or marks UNSUPPORTED,
       only caps CORROBORATED at CONSISTENT, NOT CONFIRMED (closes E1, E4, E3c)."""
+    if deliveries_truncated and trunc_boundary is None:
+        trunc_boundary = 0.0
     ref = "refs/heads/" + branch
     events = sorted((e for e in [*creations, *pushes] if e.get("ref") == ref and e.get("after")
                      and e.get("timestamp")), key=lambda e: (e["timestamp"], e.get("id", 0)))
@@ -2128,6 +2146,30 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                     hit = inspect(base, last_time, "push interval", prior)
                     if hit:
                         return hit, best_cap()
+                # Mid-stream truncation (Claude round 5): if any delivery stream was truncated
+                # at or before `when`, commits that arrived in the unread gap between `previous`
+                # and `base` could have arrived as late as `when`. Cap CORROBORATED if any such
+                # commit would be >30d stale against `when`.
+                if previous is not None and trunc_boundary is not None and when >= trunc_boundary:
+                    added_gap = _reachable(graph, base, prior)
+                    maybe_stale = [
+                        s for s in added_gap
+                        if stale(s, min(graph[s][0], _adate(graph[s])), when)
+                    ]
+                    if maybe_stale:
+                        oldest_g = min(maybe_stale, key=lambda s: (min(graph[s][0], _adate(graph[s])), s))
+                        g_date = min(graph[oldest_g][0], _adate(graph[oldest_g]))
+                        no_data.append(
+                            f"default-branch delivery log truncated at {day(trunc_boundary)}: "
+                            f"{len(maybe_stale)} commit(s) (oldest {oldest_g[:10]} claiming {day(g_date)}) "
+                            f"arrived in an unread gap before {day(when)}"
+                        )
+                        record_cap(
+                            g_date, oldest_g,
+                            f"corroboration withheld: {branch} delivery log truncated at {day(trunc_boundary)} and "
+                            f"{len(maybe_stale)} commit(s) (oldest {oldest_g[:10]} claiming {day(g_date)}) "
+                            f"arrived in an unread gap before {day(when)}",
+                        )
                 prior = before
             # Re-creations need their own evidence, even when the old default ref has disappeared.
             if creation:
@@ -2143,11 +2185,17 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             hit = inspect(head, last_time, "push interval", prior)
             if hit:
                 return hit, best_cap()
-            if deliveries_truncated:
-                added_unread = _reachable(graph, head, prior)
+            if trunc_boundary is not None:
+                added_unread = [
+                    s for s in _reachable(graph, head, prior)
+                    if s not in inherited and (
+                        s not in observed
+                        or observed[s] - min(graph[s][0], _adate(graph[s])) > STALE_ARRIVAL_DAYS * DAY
+                    )
+                ]
                 if added_unread:
-                    oldest_un = min(added_unread, key=lambda s: (graph[s][0], s))
-                    un_date = graph[oldest_un][0]
+                    oldest_un = min(added_unread, key=lambda s: (min(graph[s][0], _adate(graph[s])), s))
+                    un_date = min(graph[oldest_un][0], _adate(graph[oldest_un]))
                     no_data.append(
                         f"default-branch delivery log truncated after {day(last_time)}: "
                         f"{len(added_unread)} later commit(s) (oldest {oldest_un[:10]} claiming {day(un_date)}) "
@@ -2165,7 +2213,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
     # Git unavailable, or a historical tip was collected. Preserve positive evidence from
     # REST without treating either end of a truncated response as complete coverage.
     no_data.append("B7 default-branch graph incomplete: only sampled REST deliveries could be checked")
-    if deliveries_truncated and head != events[-1]["after"]:
+    if trunc_boundary is not None and head != events[-1]["after"]:
         last_ev_t = ts(events[-1]["timestamp"])
         no_data.append(f"default-branch delivery log truncated after {day(last_ev_t)}: later deliveries unread")
         record_cap(
@@ -2440,6 +2488,7 @@ def scan(name, check_external=True, use_clone=False):
         name, default_branch, newest[0]["sha"], sample, cres, pushes_def,
         earliest_present, fork_floors, prs, releases, out["notes"], out["no_data"],
         deliveries_truncated=bool(act_meta.get("deliveries_def_truncated")),
+        trunc_boundary=act_meta.get("deliveries_trunc_boundary"),
     )
     stale_arrival_detected = bool(stale_note)
     corroboration_capped = bool(b7_cap_note)
