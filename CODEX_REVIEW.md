@@ -444,3 +444,19 @@ Replay of all 118 round-10 repos through every commit on branch `hermes` up to `
   backdated substantive commits the same way.
 - Not measured: `f5819c2` (preserved-copy exemption), which also introduced a graph-injection hole found in review
   (`hermes_probe/claude_graph_injection_check.py`); it must be fixed before anything from the branch is merged.
+
+## Round 12 (rename fix measured on the round-10 sample, 2026-12-10)
+
+Replay through `290191e` (graph-injection blocker fix; no verdict changed) and `390c806` (open item 10, renamed default
+branches). 172 GitHub requests. Data: `codex_probe/round12/RENAME_RESULTS.md` (local only).
+
+- `390c806` cleared **3 of 26** renamed-`main` `UNSUPPORTED` verdicts (go-spacecurves, Activout.DatabaseClient, tm4e);
+  no verdict changed outside the stratum; +1 / +6 API calls per repo (median / max).
+- Of the 18 repos with an independent round-10 witness: 5 now accept the flagged SHA (each still `UNSUPPORTED` for another
+  reason), **11 had the right old ref ranked below the two-ref limit**, 1 hit the 500-event old-ref cap (Compze), 1 lost
+  its whole git graph.
+- **Coverage regression:** `ShipSoft/shipdist`. Adding old-ref tips made GitHub refuse the combined treeless fetch
+  (`not our ref`), so B7 fell back to REST. Fix assigned to Hermes: fetch required tips first, old-ref tips best-effort,
+  drop refused SHAs and retry.
+- **Ranking fix measured before implementation:** exact deletion-before = creation-after matches first, then time
+  distance: 6 more verdicts improve (1 `CORROBORATED`, 5 `CONSISTENT`), both rename probes still pass. Assigned to Hermes.
