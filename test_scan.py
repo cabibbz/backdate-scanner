@@ -1290,6 +1290,51 @@ class Round8Tests(unittest.TestCase):
                 rt = scan.scan("x/rt", check_external=False)
                 self.assertEqual(rt["verdict"], want, rt["notes"])
 
+        # Case 6 (Round 11 #2 ref ranking): noisy feature-branch deletions appear first in the
+        # `branch_deletion` list within 7 days of creation, pushing the actual replaced ref (`9.x`
+        # or `master`) below the 2-ref limit. Ranking exact `before == creation.after` matches
+        # first and then by smallest |dt| to creation selects the real replaced ref within the
+        # 2-ref limit (zero extra API calls).
+        decoy_sha = "7" * 40
+        events_noisy_exact = [
+            dict(id=16869783900, activity_type="push", ref="refs/heads/9.x",
+                 before=self.merged, after=self.tip, timestamp="2023-10-25T23:16:00Z"),
+            dict(self.creation(self.tip, self.rename), id=16869783960),
+            # 3 noisy feature-branch deletions listed BEFORE `9.x`, all within 7 days of rename
+            dict(id=16869788601, activity_type="branch_deletion", ref="refs/heads/feat-a",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-30T12:00:00Z"),
+            dict(id=16869788602, activity_type="branch_deletion", ref="refs/heads/feat-b",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-30T18:00:00Z"),
+            dict(id=16869788603, activity_type="branch_deletion", ref="refs/heads/feat-c",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-31T00:00:00Z"),
+            # Real replaced ref `9.x` appears 4th with exact `before == self.tip`
+            dict(id=16869788609, activity_type="branch_deletion", ref="refs/heads/9.x",
+                 before=self.tip, after="0" * 40, timestamp="2024-01-31T00:25:35Z"),
+        ]
+        r_exact = self.scan_fixture([tip, old], events_noisy_exact, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r_exact["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any(n.startswith("B7") for n in r_exact["notes"]), r_exact["notes"])
+
+        # Case 6b: tie-breaker by proximity when no deletion has an exact `before == creation.after`
+        # (e.g. `master` had one more commit or was deleted 2 seconds after creation while decoys
+        # were deleted days earlier, listed first in the response).
+        events_noisy_dt = [
+            dict(id=16869783900, activity_type="push", ref="refs/heads/master",
+                 before=self.merged, after=self.tip, timestamp="2023-10-25T23:16:00Z"),
+            dict(self.creation(self.tip, self.rename), id=16869783960),
+            dict(id=16869788601, activity_type="branch_deletion", ref="refs/heads/feat-a",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-27T00:00:00Z"),
+            dict(id=16869788602, activity_type="branch_deletion", ref="refs/heads/feat-b",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-28T00:00:00Z"),
+            dict(id=16869788603, activity_type="branch_deletion", ref="refs/heads/feat-c",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-29T00:00:00Z"),
+            dict(id=16869788609, activity_type="branch_deletion", ref="refs/heads/master",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-31T00:25:33Z"),
+        ]
+        r_dt = self.scan_fixture([tip, old], events_noisy_dt, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r_dt["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any(n.startswith("B7") for n in r_dt["notes"]), r_dt["notes"])
+
     def test_rename_and_issue_only(self):
         # kazu-yamamoto/dns, /activity id 16869783960 and PR #34, with intermediate commits elided.
         # Supervisor review: the created tip is the PR merge itself, so the whole rename is re-delivered history.

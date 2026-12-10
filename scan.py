@@ -2020,19 +2020,26 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
     def_creations = [e for e in events if e.get("activity_type") == "branch_creation"]
     if def_creations:
         max_cre_ts = max(ts(c["timestamp"]) for c in def_creations)
-        cand_old_refs = []
-        seen_old = {ref}
+        # Round 11 #2 (candidate ranking): rank exact matches (`before` == creation `after`)
+        # first, then by smallest timestamp distance to a default-branch `branch_creation`,
+        # keeping the two-ref cap. Avoids noisy branch deletions pushing the real replaced ref
+        # (`9.x`, `master`) below the 2-ref cutoff.
         creation_tips = {e["after"] for e in def_creations}
-        for d in (deletions or ()):
+        cre_ts = [ts(c["timestamp"]) for c in def_creations]
+        cand_scores = {}  # ref -> (not_exact_bool, min_abs_dt, first_idx)
+        for idx, d in enumerate(deletions or ()):
             dref = d.get("ref") or ""
-            if not dref.startswith("refs/heads/") or dref in seen_old:
+            if not dref.startswith("refs/heads/") or dref == ref:
                 continue
-            if d.get("before") in creation_tips or any(
-                abs(ts(d["timestamp"]) - ts(c["timestamp"])) <= 7 * DAY
-                for c in def_creations if d.get("timestamp")
-            ):
-                seen_old.add(dref)
-                cand_old_refs.append(dref)
+            exact = d.get("before") in creation_tips
+            dt_min = min((abs(ts(d["timestamp"]) - ct) for ct in cre_ts), default=float("inf")) if d.get("timestamp") else float("inf")
+            if not exact and dt_min > 7 * DAY:
+                continue
+            score = (0 if exact else 1, dt_min, idx)
+            if dref not in cand_scores or score < cand_scores[dref]:
+                cand_scores[dref] = score
+        cand_old_refs = [r for r, _ in sorted(cand_scores.items(), key=lambda kv: kv[1])]
+        seen_old = {ref} | set(cand_old_refs)
         # If no deletion matched (e.g. replaced ref was kept or deleted outside the deletion page),
         # scan recent pushes strictly for refs whose `after`/`before` already sits in our sampled
         # history or creation tips (never an arbitrary unrelated ref — Round 9 #2).
@@ -2042,13 +2049,19 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                 max_pages=1,
             )
             sample_shas = {c["sha"] for c in commits} | creation_tips
-            for ev in (untyped or ()):
+            push_scores = {}
+            for idx, ev in enumerate(untyped or ()):
                 eref = ev.get("ref") or ""
                 if not eref.startswith("refs/heads/") or eref in seen_old or not ev.get("timestamp"):
                     continue
-                if ts(ev["timestamp"]) <= max_cre_ts and (ev.get("after") in sample_shas or ev.get("before") in sample_shas):
-                    seen_old.add(eref)
-                    cand_old_refs.append(eref)
+                ev_t = ts(ev["timestamp"])
+                if ev_t <= max_cre_ts and (ev.get("after") in sample_shas or ev.get("before") in sample_shas):
+                    exact = ev.get("after") in creation_tips
+                    dt_min = min((abs(ev_t - ct) for ct in cre_ts), default=float("inf"))
+                    score = (0 if exact else 1, dt_min, idx)
+                    if eref not in push_scores or score < push_scores[eref]:
+                        push_scores[eref] = score
+            cand_old_refs = [r for r, _ in sorted(push_scores.items(), key=lambda kv: kv[1])]
         for old_ref in cand_old_refs[:2]:
             old_short = urllib.parse.quote(old_ref[len("refs/heads/"):], safe="")
             # Read OLDEST-FIRST (`direction=asc`) up to MAX_ACTIVITY_PAGES (5 pages = 500 events),
