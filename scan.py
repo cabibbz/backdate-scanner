@@ -1856,13 +1856,19 @@ def _fork_provenance(name, repo, head_sha, default_commits, no_data):
 
 
 MAX_PRESERVED_MSG_LOOKUPS = 40  # hard cap on REST /git/commits/{sha} calls for force_push message checks
+MAX_GRAPH_REFUSED_RETRIES = 8   # max retries dropping `not our ref <sha>` in `_arrival_graph`
+_NOT_OUR_REF_RE = re.compile(r"not our ref\s+([0-9a-fA-F]{40})", re.I)
 
 
-def _arrival_graph(name, tips):
+def _arrival_graph(name, tips, no_data=None):
     """Read immutable commit headers in one treeless fetch, independent of REST page limits.
     Output format uses ONLY git-generated digits and hex (`%ct %at %H %P`) — never any
-    forger-controlled commit message bytes (Round 7 graph-injection fix)."""
-    if not tips or not all(re.fullmatch(r"[0-9a-fA-F]{40}", sha) for sha in tips):
+    forger-controlled commit message bytes (Round 7 graph-injection fix).
+    Round 11 #1: if GitHub refuses an unservable/GC'd SHA (`not our ref <sha>`), drop that SHA
+    and retry (bounded by MAX_GRAPH_REFUSED_RETRIES) while recording it in `no_data`, so one
+    missing object never invalidates the whole graph."""
+    remaining = {sha.lower() for sha in (tips or ()) if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", sha)}
+    if not remaining or len(remaining) != len(set(tips or ())):
         return {}
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", name):
         return {}
@@ -1874,17 +1880,43 @@ def _arrival_graph(name, tips):
     git = ["git"]
     if os.name == "nt":
         git += ["-c", "http.sslBackend=openssl"]
+    dropped = []
     try:
         with tempfile.TemporaryDirectory(prefix="bdscan_graph_") as tmp:
             def run(args, **kw):
                 return subprocess.run(git + ["-C", tmp] + args, env=env, capture_output=True,
                                       check=True, timeout=120, **kw)
             run(["init", "--bare", "--quiet"])
-            # stdin avoids OS command-line limits on long lists of observed tips.
-            run(["fetch", "--quiet", "--no-tags", "--filter=tree:0", "--stdin",
-                 f"https://github.com/{name}.git"], input="\n".join(sorted(tips)).encode())
+            fetched_ok = False
+            for _ in range(MAX_GRAPH_REFUSED_RETRIES + 1):
+                if not remaining:
+                    break
+                payload = "\n".join(sorted(remaining)).encode()
+                r = subprocess.run(
+                    git + ["-C", tmp, "fetch", "--quiet", "--no-tags", "--filter=tree:0", "--stdin",
+                           f"https://github.com/{name}.git"],
+                    env=env, input=payload, capture_output=True, timeout=120,
+                )
+                if r.returncode == 0:
+                    fetched_ok = True
+                    break
+                stderr = (r.stderr or b"").decode("utf-8", "replace")
+                refused = {m.group(1).lower() for m in _NOT_OUR_REF_RE.finditer(stderr)}
+                removable = refused & remaining
+                if not removable:
+                    break
+                remaining -= removable
+                dropped.extend(sorted(removable))
+            if dropped and no_data is not None:
+                sample_shas = ", ".join(s[:10] for s in dropped[:3])
+                more = f" (+{len(dropped) - 3} more)" if len(dropped) > 3 else ""
+                no_data.append(
+                    f"B7 git fetch skipped {len(dropped)} unservable object(s) (`not our ref`: {sample_shas}{more})"
+                )
+            if not fetched_ok or not remaining:
+                return {}
             data = run(["rev-list", "--parents", "--format=%ct %at %H %P", "--stdin"],
-                       input="\n".join(sorted(tips)).encode()).stdout
+                       input="\n".join(sorted(remaining)).encode()).stdout
         graph = {}
         for row in data.decode("ascii").splitlines():
             if row.startswith("commit "):
@@ -1899,6 +1931,9 @@ def _arrival_graph(name, tips):
         return graph
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
+
+
+_default_arrival_graph = _arrival_graph
 
 
 def _reachable(graph, head, stop=()):
@@ -2097,12 +2132,17 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         for c in commits if "parents" in c
     }
     msg_by_sha = {c["sha"]: (c["commit"].get("message") or "") for c in commits if "commit" in c}
-    tips = {s for e in events for s in (e.get("before"), e["after"]) if s and s != zero} | {head} | prior_ref_tips
+    def _fetch_graph(req_tips):
+        if _arrival_graph is _default_arrival_graph:
+            return _arrival_graph(name, req_tips, no_data=no_data)
+        return _arrival_graph(name, req_tips)
+
+    def_tips = {s for e in events for s in (e.get("before"), e["after"]) if s and s != zero} | {head}
     needed = set()
-    for tip in tips:
+    for tip in def_tips:
         needed.update(_reachable(graph, tip, needed))
     if not needed.issubset(graph) and api is _default_api:
-        fetched = _arrival_graph(name, tips)
+        fetched = _fetch_graph(def_tips)
         if fetched:
             graph = {
                 sha: (
@@ -2112,8 +2152,31 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                 )
                 for sha, entry in fetched.items()
             }
-            needed = set(graph) | tips
-    complete = needed.issubset(graph)
+            needed = set(graph) | def_tips
+    # Round 11 #1: if an unservable historical tip (e.g. a GC'd force-push `before`) was skipped
+    # via `not our ref`, keep the graph usable for every event whose tip IS present rather than
+    # dropping the whole default-branch graph to the weak REST fallback. Require `head` and all
+    # reachable ancestors of fetched nodes to be present.
+    graph_closed = head in graph and all(p in graph for entry in graph.values() for p in entry[1])
+    complete = needed.issubset(graph) or (bool(graph) and graph_closed and any(e["after"] in graph for e in events))
+    # Round 11 #1: fetch old-ref tips separately and best-effort so one unservable/GC'd
+    # old-ref object never breaks the required default-branch graph.
+    extra_old_tips = prior_ref_tips - set(graph)
+    if extra_old_tips and api is _default_api:
+        old_fetched = _fetch_graph(extra_old_tips)
+        if old_fetched:
+            for sha, entry in old_fetched.items():
+                if sha not in graph:
+                    graph[sha] = (
+                        entry[0],
+                        entry[1],
+                        entry[2] if len(entry) > 2 else entry[0],
+                    )
+        else:
+            no_data.append(
+                f"B7 prior-ref git fetch unavailable for {len(extra_old_tips)} tip(s); "
+                f"old-ref coverage limited to already-fetched history"
+            )
     if inherited:
         # A verified upstream descendant also establishes inheritance beyond the REST sample.
         upstream = set()
@@ -2560,7 +2623,14 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             tip, base, when = event["after"], event.get("before"), ts(event["timestamp"])
             ev_kind = event.get("activity_type")
             creation = ev_kind == "branch_creation"
-            if not creation and base and base != zero and base != previous:
+            if tip not in graph:
+                # Tip was refused/GC'd by the remote (`not our ref`); already recorded in `no_data`.
+                # If a subsequent event has a `before` we can inspect, we cannot safely assume
+                # commits between `previous` and that `before` arrived at `last_time`.
+                if trunc_boundary is None or when < trunc_boundary:
+                    trunc_boundary = when
+                continue
+            if not creation and base and base != zero and base != previous and base in graph:
                 before = _reachable(graph, base)
                 if previous in before:
                     hit = inspect(base, last_time, "push interval", prior)
@@ -2597,9 +2667,9 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             # For a force_push (E3b part B), commits already reachable from `before` (or `prior`)
             # were already on the default branch (e.g. a genuine reset to an ancestor stays clean),
             # while newly introduced commits not reachable from `before` are checked at `when`.
-            if ev_kind == "force_push" and base and base != zero:
+            if ev_kind == "force_push" and base and base != zero and base in graph:
                 prior = prior | _reachable(graph, base)
-            hit = inspect(tip, when, ev_kind, prior, base=base)
+            hit = inspect(tip, when, ev_kind, prior, base=base if (base and base in graph) else None)
             if hit:
                 return hit, best_cap()
             prior.update(_reachable(graph, tip, prior))

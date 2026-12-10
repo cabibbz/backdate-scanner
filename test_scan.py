@@ -1408,6 +1408,106 @@ class Round8Tests(unittest.TestCase):
         self.assertEqual(r["contradictions"], [], r["contradictions"])
         self.assertEqual(r["verdict"], "CORROBORATED")
 
+    def test_refused_old_ref_object_and_not_our_ref_retry(self):
+        # Round 11 #1:
+        # (a) _arrival_graph must drop `not our ref <sha>` objects, retry (bounded), record in
+        #     `no_data`, and still return the graph for the remaining valid tips (local git repo,
+        #     no network).
+        # (b) One unservable/GC'd old-ref tip must never break the required default-branch graph
+        #     fetch in _stale_default_arrival (ShipSoft/shipdist regression).
+        import subprocess, tempfile
+        def git(cwd, *args, env=None, inp=None):
+            return subprocess.run(["git", "-C", cwd, *args], capture_output=True, check=True,
+                                  env=env, input=inp).stdout.decode().strip()
+        def mk_commit(cwd, msg, when, parents):
+            env = dict(os.environ, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when,
+                       GIT_AUTHOR_NAME="Dev", GIT_AUTHOR_EMAIL="dev@example.org",
+                       GIT_COMMITTER_NAME="Dev", GIT_COMMITTER_EMAIL="dev@example.org")
+            tree = git(cwd, "write-tree", env=env)
+            args = ["commit-tree", tree] + sum((["-p", p] for p in parents), [])
+            return subprocess.run(["git", "-C", cwd, *args], capture_output=True, check=True,
+                                  env=env, input=msg).stdout.decode().strip()
+
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "src")
+            os.makedirs(src)
+            git(src, "init", "-q")
+            git(src, "config", "uploadpack.allowAnySHA1InWant", "true")
+            c1 = mk_commit(src, b"init\n", "2020-01-01T00:00:00Z", [])
+            c2 = mk_commit(src, b"work\n", "2020-01-02T00:00:00Z", [c1])
+            git(src, "update-ref", "refs/heads/main", c2)
+            url = src.replace("\\", "/")
+            bogus = "f" * 40
+            no_data = []
+            env_patch = {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"url.{url}.insteadOf",
+                "GIT_CONFIG_VALUE_0": "https://github.com/x/refused.git",
+            }
+            with patch.dict(os.environ, env_patch), patch.object(scan, "TOKEN", ""):
+                g = scan._arrival_graph("x/refused", {c2, bogus}, no_data=no_data)
+            self.assertIn(c1, g)
+            self.assertIn(c2, g)
+            self.assertNotIn(bogus, g)
+            self.assertTrue(any("not our ref" in n and bogus[:10] in n for n in no_data), no_data)
+
+        # (b) Separate default-branch vs best-effort old-ref fetch: a refused old-ref tip
+        # fails the old-ref fetch without breaking the default-branch graph or dropping B7.
+        r0 = self.commit("a" * 40, "2018-01-02T10:00:00Z")
+        stale_c = self.commit("b" * 40, "2018-06-01T10:00:00Z", r0["sha"])
+        tip_c = self.commit("c" * 40, "2026-12-09T10:00:00Z", stale_c["sha"])
+        bogus_old = "d" * 40
+        cre = [self.creation(tip_c["sha"], "2026-12-09T10:05:00Z")]
+        dels = [dict(id=50, activity_type="branch_deletion", ref="refs/heads/master",
+                     before=tip_c["sha"], after="0" * 40, timestamp="2026-12-09T10:05:05Z")]
+        # Old ref `master` had an on-time push to `r0` (2018)? Use a 2026-12-08 push whose `after`
+        # is `bogus_old` (unservable), so old-ref fetch fails cleanly while default-branch graph stays intact.
+        old_push = [dict(id=10, activity_type="push", ref="refs/heads/master",
+                         before=r0["sha"], after=bogus_old, timestamp="2026-12-08T10:00:00Z")]
+        def_graph = {
+            r0["sha"]: (scan.ts(r0["commit"]["committer"]["date"]), [], scan.ts(r0["commit"]["author"]["date"])),
+            stale_c["sha"]: (scan.ts(stale_c["commit"]["committer"]["date"]), [r0["sha"]], scan.ts(stale_c["commit"]["author"]["date"])),
+            tip_c["sha"]: (scan.ts(tip_c["commit"]["committer"]["date"]), [stale_c["sha"]], scan.ts(tip_c["commit"]["author"]["date"])),
+        }
+        fetch_calls = []
+        def fake_graph(name, tips, no_data=None):
+            fetch_calls.append(set(tips))
+            # Refuse any fetch that includes the unservable old-ref tip
+            if bogus_old in tips:
+                return {}
+            return def_graph
+
+        def fake_api(path, headers=False, token=None):
+            res = []
+            if path == "/repos/x/ship":
+                res = dict(created_at="2018-01-01T00:00:00Z", default_branch="main", fork=False, private=False)
+            elif path.startswith("/repos/x/ship/commits?per_page=100"):
+                # Return only newest 1 commit so _arrival_graph MUST be used
+                res = [tip_c]
+            elif "/activity?" in path:
+                q = scan.urllib.parse.parse_qs(path.split("?", 1)[1])
+                at = q.get("activity_type", [None])[0]
+                rq = q.get("ref", [None])[0]
+                if at == "branch_creation":
+                    res = cre
+                elif at == "branch_deletion":
+                    res = dels
+                elif rq in ("master", "refs/heads/master"):
+                    res = old_push
+                elif at is None and rq is None and q.get("per_page") == ["1"]:
+                    res = old_push
+            return (res, {"Link": ""}) if headers else res
+
+        with patch.object(scan, "api", fake_api), patch.object(scan, "_default_api", fake_api), \
+                patch.object(scan, "_arrival_graph", fake_graph):
+            r = scan.scan("x/ship", check_external=False)
+        self.assertGreaterEqual(len(fetch_calls), 2, fetch_calls)
+        self.assertNotIn(bogus_old, fetch_calls[0])
+        self.assertEqual(r["verdict"], "UNSUPPORTED")
+        self.assertTrue(any(n.startswith("B7") and r0["sha"][:10] in n for n in r["notes"]), r["notes"])
+        self.assertFalse(any("graph incomplete" in n for n in r["no_data"]), r["no_data"])
+        self.assertTrue(any("prior-ref git fetch unavailable" in n for n in r["no_data"]), r["no_data"])
+
     def test_force_push_preserved_message_lookup_cap(self):
         # Round 7 review #2: _force_push_preserved must match dates in memory first and enforce
         # MAX_PRESERVED_MSG_LOOKUPS on REST message fetches, falling back to capping CORROBORATED
