@@ -1,0 +1,120 @@
+{
+  "N1_stolen_webflow": {
+    "donor": "iShowLeo/Csharp-lessons",
+    "donor_sha": "833dfe70616d2e73ba13662230e1dce0b5154fe8",
+    "donor_date": "2018-03-14T11:05:55Z",
+    "github_verified_in_new_repo": false,
+    "scan_verdict": "UNSUPPORTED",
+    "first_sighting": "2026-12-09 (repo created)",
+    "notes": [
+      "B7 main branch_creation on 2026-12-09 delivered tip 8984ce69ad claiming committer date 2018-03-15 (3,191 days earlier)",
+      "2 of 2 sampled commits claim dates before any outside record, the oldest by 8.7 years. Imports and copied history look the same."
+    ],
+    "contradictions": []
+  },
+  "N3_crossref_branch_swap": {
+    "scan_verdict": "UNSUPPORTED",
+    "contradictions": [],
+    "notes": [
+      "B7 trunk branch_creation on 2026-12-09 delivered tip a3cbea1df3 claiming committer date 2018-05-01 (3,144 days earlier)",
+      "1 of 1 sampled commits claim dates before any outside record, the oldest by 8.6 years. Imports and copied history look the same."
+    ]
+  },
+  "N4_two_step_laundering": {
+    "scan_verdict": "UNSUPPORTED",
+    "contradictions": [],
+    "notes": [
+      "B6 main force-pushed 2026-12-09 delivered commit(s) 3,144 days old, no twin matched within 100 commits",
+      "1 of 2 sampled commits claim dates before any outside record, the oldest by 8.6 years. Imports and copied history look the same."
+    ]
+  },
+  "N5_default_branch_flood": {
+    "scan_verdict": "UNSUPPORTED",
+    "force_pushes_checked": 25,
+    "contradictions": [],
+    "no_data": [
+      "2+ older non-default force-pushes not examined",
+      "no GitHub-signed commit in the sample: no cryptographic anchor inside history"
+    ]
+  },
+  "N6_blob_sha_perturbation": {
+    "scan_verdict": "UNSUPPORTED",
+    "contradictions": [],
+    "notes": [
+      "B6 main force-pushed 2026-12-09 delivered commit(s) 3,144 days old, no twin matched within 100 commits",
+      "1 of 2 sampled commits claim dates before any outside record, the oldest by 8.6 years. Imports and copied history look the same."
+    ]
+  },
+  "N7_vis_flip_and_custom_refs": {
+    "private_activity_count": 2,
+    "custom_ref_logged": false,
+    "unauth_public_activity_retained": 2,
+    "private_force_push_exposed_after_public": true
+  },
+  "N2c_forged_gpg": {
+    "github_verified_2017_commit": false,
+    "reason": "invalid",
+    "commit_date": "2017-01-01T12:05:00Z",
+    "api_key_upload_created_at": "2026-12-09T16:17:27.000-05:00",
+    "pgp_forged_ctime": "2017-01-01T12:00:00Z"
+  },
+  "N10_forged_ssh": {
+    "github_verified_2017_ssh_commit": true,
+    "reason": "valid",
+    "scan_verdict": "CONTRADICTED",
+    "contradictions": [
+      "C7 cc6d191c87 dated 2017-01-01 carries an SSH commit signature (Git 2.34 added SSH signing 2021-11-15)"
+    ]
+  },
+  "N11_poison_anchor_plus_fresh_tip": {
+    "donor": "Jugnu000/worldwide2-",
+    "donor_sha": "6538d73289d38eb8835c7bd9d5bcc0a4ec26c631",
+    "scan_verdict": "CONSISTENT, NOT CONFIRMED",
+    "first_sighting": "2024-05-22 (earliest GitHub-signed commit in sample)",
+    "notes": [
+      "oldest claimed date (2024-05-22) precedes 2026-12-09 (earliest repo that could hold it) by 931 days; GitHub-signed commits created later cannot corroborate pre-repo dates"
+    ]
+  },
+  "N2d_forged_gpg_valid_lf": {
+    "github_verified_2017_gpg": true,
+    "reason": "valid"
+  },
+  "N12_search_stolen_commit": {
+    "donor_sha": "6538d73289d38eb8835c7bd9d5bcc0a4ec26c631",
+    "total_count": 1,
+    "repos": [
+      "Jugnu000/worldwide2-"
+    ]
+  },
+  "N13_audiokyc_content_forensics": {
+    "arxiv_samples": [
+      [
+        "PLAN.md",
+        "2024-02",
+        "2402.18085"
+      ],
+      [
+        "REVIEW_HERMES_CANDIDATES.md",
+        "2026-10",
+        "arXiv:2610.22301"
+      ],
+      [
+        "angle2/ANGLES.md",
+        "2026-09",
+        "2609.11404"
+      ]
+    ],
+    "copyright_samples": [
+      [
+        "baselines/third_party/LICENSE.aasist",
+        "Copyright (c) 2021"
+      ],
+      [
+        "baselines/third_party/LICENSE.ssl_antispoofing",
+        "Copyright (c) 2022"
+      ]
+    ],
+    "tz_preserved_in_patch_accept_header": true,
+    "tz_stripped_to_Z_in_rest_json": true
+  }
+}

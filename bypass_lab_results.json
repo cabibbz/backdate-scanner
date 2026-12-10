@@ -1,0 +1,26 @@
+{
+  "bypass1_branch_swap": {
+    "scan": "=== cabibbz/backdate-scanner-lab-20261209: UNSUPPORTED\n    claims 2018-05-01 to 2018-05-02 | repo created 2026-12-09 | first outside record 2026-12-09 (repo created)\n    sampled 2 commits | force-pushes checked: 0\n    note    2 of 2 sampled commits claim dates before any outside record, the oldest by 8.6 years. Imports and copied history look the same.\n    no data no force-push in the activity log: B1, B6 had nothing to compare\n    no data no GitHub-signed commit in the sample: no anchor inside the history",
+    "force_pushes_logged": 0,
+    "branch_deletions_logged": 2,
+    "old_deleted_tip_served": true
+  },
+  "bypass2_author_only": {
+    "scan": "=== cabibbz/backdate-lab-b2-author-only: CONSISTENT, NOT CONFIRMED\n    claims 2026-12-09 to 2026-12-09 | repo created 2026-12-09 | first outside record 2026-12-09 (repo created)\n    sampled 1 commits | force-pushes checked: 1\n    note    no date precedes the repo, but nothing on GitHub's clock shows when the early commits arrived\n    no data no GitHub-signed commit in the sample: no anchor inside the history",
+    "author_date": "2018-05-01T12:00:00Z",
+    "committer_date": "2026-12-09T18:35:16Z"
+  },
+  "bypass3_perturb_plus_fresh_tip": {
+    "scan": "=== cabibbz/backdate-lab-b3-perturb: UNSUPPORTED\n    claims 2018-05-01 to 2026-12-09 | repo created 2026-12-09 | first outside record 2026-12-09 (repo created)\n    sampled 3 commits | force-pushes checked: 1\n    note    2 of 3 sampled commits claim dates before any outside record, the oldest by 8.6 years. Imports and copied history look the same.\n    no data no GitHub-signed commit in the sample: no anchor inside the history"
+  },
+  "bypass4_fp_flood": {
+    "scan": "=== cabibbz/backdate-lab-b4-flood: UNSUPPORTED\n    claims 2018-05-01 to 2018-05-01 | repo created 2026-12-09 | first outside record 2026-12-09 (repo created)\n    sampled 1 commits | force-pushes checked: 25\n    note    1 of 1 sampled commits claim dates before any outside record, the oldest by 8.6 years. Imports and copied history look the same.\n    no data 2+ older force-pushes not examined\n    no data no GitHub-signed commit in the sample: no anchor inside the history"
+  },
+  "bypass5_corroborated_spoof_and_tags": {
+    "scan": "=== cabibbz/backdate-lab-b5-anchor-and-tags: CONSISTENT, NOT CONFIRMED\n    claims 2026-11-10 to 2026-12-09 | repo created 2026-12-09 | first outside record 2026-12-09 (repo created)\n    sampled 2 commits | force-pushes checked: 0\n    note    no date precedes the repo, but nothing on GitHub's clock shows when the early commits arrived\n    no data no force-push in the activity log: B1, B6 had nothing to compare\n    no data no GitHub-signed commit in the sample: no anchor inside the history",
+    "tag_entries_in_activity": 0
+  },
+  "bypass6_middle_blindspot": {
+    "scan": "=== cabibbz/backdate-lab-b6-middle-blindspot: CONSISTENT, NOT CONFIRMED\n    claims 2026-12-01 to 2026-12-09 | repo created 2026-12-09 | first outside record 2026-12-09 (repo created)\n    sampled 111 commits (newest and oldest 100 only) | force-pushes checked: 0\n    note    no date precedes the repo, but nothing on GitHub's clock shows when the early commits arrived\n    no data no force-push in the activity log: B1, B6 had nothing to compare\n    no data no GitHub-signed commit in the sample: no anchor inside the history"
+  }
+}

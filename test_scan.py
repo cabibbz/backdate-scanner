@@ -1,0 +1,1308 @@
+"""Regression & false-positive test suite for hardened scan.py.
+
+Covers:
+  1. Pure unit tests (parsers, AST syntax epochs, lockfile format epochs, metadata rules).
+  2. Live adversarial regression tests against cabibbz/audiokyc + all 6 bypass lab repos.
+  3. Live false-positive control sweep (including Infinity-X-Devices and hashicorp/terraform).
+
+Usage:
+  GH_TOKEN=$(gh auth token) python test_scan.py [--unit-only]
+"""
+import argparse
+import base64
+import datetime as dt
+import io
+import json
+import os
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if not os.environ.get("GH_TOKEN"):
+    try:
+        os.environ["GH_TOKEN"] = subprocess.check_output(["gh", "auth", "token"], text=True).strip()
+    except Exception:
+        pass
+
+import scan
+
+
+class UnitTests(unittest.TestCase):
+    def test_parse_pinned_deps_requirements(self):
+        txt = """
+        # comment
+        torch==2.5.1
+        anyio==4.16.0  # inline
+        requests>=2.0
+        """
+        deps = scan.parse_pinned_deps("requirements.lock.txt", txt)
+        self.assertEqual(deps, [("pypi", "torch", "2.5.1"), ("pypi", "anyio", "4.16.0")])
+
+    def test_parse_pinned_deps_package_lock(self):
+        txt = (
+            '{"lockfileVersion": 3, "packages": {'
+            '"": {"name": "app", "version": "1.0.0"}, '
+            '"packages/my-lib": {"version": "2.0.0"}, '
+            '"node_modules/my-lib": {"resolved": "packages/my-lib", "link": true, "version": "2.0.0"}, '
+            '"node_modules/next": {"version": "15.0.0", "resolved": "https://registry.npmjs.org/next/-/next-15.0.0.tgz"}'
+            '}}'
+        )
+        deps = scan.parse_pinned_deps("package-lock.json", txt)
+        # Local workspace packages & symlinks must be excluded; registry package included
+        self.assertEqual(deps, [("npm", "next", "15.0.0")])
+
+    def test_parse_pinned_deps_uv_lock_skips_local_editable(self):
+        txt = (
+            '[[package]]\nname = "my-local-pkg"\nversion = "0.1.0"\nsource = { editable = "." }\n\n'
+            '[[package]]\nname = "anyio"\nversion = "4.16.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+        )
+        self.assertEqual(scan.parse_pinned_deps("uv.lock", txt), [("pypi", "anyio", "4.16.0")])
+
+    def test_parse_pinned_deps_cargo_lock(self):
+        txt = (
+            'version = 4\n\n'
+            '[[package]]\nname = "ripgrep"\nversion = "0.1.0"\n\n'
+            '[[package]]\nname = "serde"\nversion = "1.0.210"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        )
+        deps = scan.parse_pinned_deps("Cargo.lock", txt)
+        # Local workspace package (ripgrep, no source) must be excluded; registry package included (Codex #3)
+        self.assertEqual(deps, [("crates", "serde", "1.0.210")])
+
+    def test_parse_pinned_deps_go_mod(self):
+        txt = "module example.com/app\nrequire (\n\tgolang.org/x/sync v0.8.0\n)\n"
+        deps = scan.parse_pinned_deps("go.mod", txt)
+        self.assertEqual(deps, [("go", "golang.org/x/sync", "v0.8.0")])
+
+    def test_lockfile_format_epochs(self):
+        t2018 = scan.iso_ts("2018-01-01")
+        t2025 = scan.iso_ts("2025-01-01")
+        self.assertTrue(scan.check_lockfile_format_epochs("package-lock.json", '{"lockfileVersion": 3}', t2018))
+        self.assertFalse(scan.check_lockfile_format_epochs("package-lock.json", '{"lockfileVersion": 3}', t2025))
+        self.assertTrue(scan.check_lockfile_format_epochs("Cargo.lock", "version = 4\n", t2018))
+        self.assertFalse(scan.check_lockfile_format_epochs("Cargo.lock", "version = 4\n", t2025))
+
+    def test_python_syntax_epochs(self):
+        src = "from __future__ import annotations\ndef f(x: int | str) -> int:\n    if (n := len(str(x))) > 0:\n        match n:\n            case 1: return 1\n    return 0\n"
+        epochs = dict(scan.check_python_syntax_epochs(src))
+        # Codex #1: conservative PEP-draft dates (not final releases) and NO BitOr annotation flag
+        self.assertEqual(epochs["Py3.7 from __future__ import annotations (PEP 563 draft 2017-09)"], "2017-09-01")
+        self.assertEqual(epochs["Py3.8 walrus operator (:=) (PEP 572 draft 2018-02)"], "2018-02-01")
+        self.assertEqual(epochs["Py3.10 match/case (PEP 622 draft 2020-06)"], "2020-06-01")
+        self.assertNotIn("Py3.10 PEP604 X | Y type annotation", epochs)
+
+    def test_python_bitor_outside_annotation_not_flagged(self):
+        # Bitwise OR in normal expression OR annotation (`def f(x: 1 | 2)`) existed since Python 3.0 — must NOT flag!
+        self.assertEqual(scan.check_python_syntax_epochs("flags = 1 | 2\n"), [])
+        self.assertEqual(scan.check_python_syntax_epochs("def f(x: 1 | 2) -> int:\n    return 0\n"), [])
+
+    def test_c7_ssh_uses_committer_date_not_author_date(self):
+        # Codex #2: OpenSSH PR #262 — contributor authored 2021-09-01, maintainer signed & committed 2024-07-20
+        openssh_pr262 = {
+            "sha": "c276672fc0e9" + "0" * 28,
+            "commit": {
+                "author": {"name": "Contrib", "email": "c@example.com", "date": "2021-09-01T12:00:00Z"},
+                "committer": {"name": "Maintainer", "email": "m@example.com", "date": "2024-07-20T12:00:00Z"},
+                "verification": {"verified": True, "signature": "-----BEGIN SSH SIGNATURE-----\nabc\n-----END SSH SIGNATURE-----"},
+            },
+        }
+        self.assertEqual(scan.check_commit_metadata(openssh_pr262), [])
+
+    def test_metadata_c1_c6_c7(self):
+        fake = {
+            "sha": "a" * 40,
+            "commit": {
+                "author": {"name": "dependabot[bot]", "email": "12345+bot@users.noreply.github.com", "date": "2016-01-01T00:00:00Z"},
+                "committer": {"name": "Dev", "email": "dev@example.com", "date": "2016-01-01T00:00:00Z"},
+                "verification": {"signature": "-----BEGIN SSH SIGNATURE-----\nabc\n-----END SSH SIGNATURE-----"},
+            },
+        }
+        hits = scan.check_commit_metadata(fake)
+        codes = {h.split()[0] for h in hits}
+        self.assertEqual(codes, {"C1", "C6", "C7"})
+
+    def test_collapse_force_push_chains(self):
+        events = [
+            {"id": 1, "ref": "refs/heads/main", "before": "a" * 40, "after": "b" * 40, "timestamp": "2026-12-09T00:01:00Z"},
+            {"id": 2, "ref": "refs/heads/main", "before": "b" * 40, "after": "c" * 40, "timestamp": "2026-12-09T00:02:00Z"},
+            {"id": 3, "ref": "refs/heads/main", "before": "c" * 40, "after": "d" * 40, "timestamp": "2026-12-09T00:03:00Z"},
+        ]
+        out = scan.collapse_force_push_chains(events)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["before"], "a" * 40)
+        self.assertEqual(out[0]["after"], "d" * 40)
+        self.assertEqual(out[0]["chain_len"], 3)
+
+    def test_norm_blob_hash_ignores_trailing_whitespace(self):
+        h1 = scan._norm_blob_hash(b'print("hello")\n')
+        h2 = scan._norm_blob_hash(b'print("hello") \r\n\n')
+        h3 = scan._norm_blob_hash(b'print("world")\n')
+        self.assertEqual(h1, h2)
+        self.assertNotEqual(h1, h3)
+
+    def test_c18_pgp_sig_ctime_must_fire_and_must_not_fire(self):
+        import base64
+        def _make_v4_pgp_sig(unix_ts):
+            # Minimal valid OpenPGP v4 signature packet (old format tag 2, 1-byte len):
+            # body = ver(4), sigtype(0), pubalg(1), hashalg(8), hashed_len(6), subpacket(len=5, type=2, ts=4B)
+            sub = bytes([5, 2]) + int(unix_ts).to_bytes(4, "big")
+            body = bytes([4, 0, 1, 8, 0, len(sub)]) + sub + bytes([0, 0, 0, 0])
+            pkt = bytes([0x88, len(body)]) + body
+            b64 = base64.b64encode(pkt).decode()
+            return f"-----BEGIN PGP SIGNATURE-----\n\n{b64}\n-----END PGP SIGNATURE-----"
+
+        # Signed long after the date it claims: a NOTE, never proof. Retroactive re-signing with preserved
+        # dates (`git rebase --committer-date-is-author-date --gpg-sign`) produces exactly this shape
+        # (claude_probe/c18_resign_check.py uses a real signature).
+        sig_2026 = _make_v4_pgp_sig(int(scan.ts("2026-12-09T12:00:00Z")))
+        self.assertEqual(scan.parse_pgp_sig_ctime(sig_2026), int(scan.ts("2026-12-09T12:00:00Z")))
+        bad_c = {
+            "sha": "a" * 40,
+            "commit": {
+                "author": {"name": "Dev", "email": "dev@example.com", "date": "2018-01-01T12:00:00Z"},
+                "committer": {"name": "Dev", "email": "dev@example.com", "date": "2018-01-01T12:00:00Z"},
+                "verification": {"signature": sig_2026},
+            },
+        }
+        late_notes = []
+        hits = scan.check_commit_metadata(bad_c, notes=late_notes)
+        self.assertFalse(any(h.startswith("C18 ") for h in hits), hits)
+        self.assertTrue(any(n.startswith("C18 ") and "2026-12-09" in n for n in late_notes), late_notes)
+
+        # Must-fire: PGP signature claimed before Git 1.7.9 added gpgsig (2012-01-27)
+        pre_git_sig = {
+            "sha": "b" * 40,
+            "commit": {
+                "author": {"name": "Dev", "email": "dev@example.com", "date": "2010-05-01T12:00:00Z"},
+                "committer": {"name": "Dev", "email": "dev@example.com", "date": "2010-05-01T12:00:00Z"},
+                "verification": {"signature": _make_v4_pgp_sig(int(scan.ts("2010-05-01T12:00:00Z")))},
+            },
+        }
+        hits_pre = scan.check_commit_metadata(pre_git_sig)
+        self.assertTrue(any(h.startswith("C18 ") and "2012-01-27" in h for h in hits_pre), hits_pre)
+
+        # Must-not-fire: honest commit signed within seconds of committer date (even if author date is 2018!)
+        ok_c = {
+            "sha": "c" * 40,
+            "commit": {
+                "author": {"name": "Contrib", "email": "c@example.com", "date": "2018-01-01T12:00:00Z"},
+                "committer": {"name": "Maint", "email": "m@example.com", "date": "2026-12-09T11:59:50Z"},
+                "verification": {"signature": sig_2026},
+            },
+        }
+        self.assertEqual(scan.check_commit_metadata(ok_c), [])
+
+    def test_c19_workflow_and_expanded_lockfile_epochs_must_and_must_not_fire(self):
+        t2020 = scan.iso_ts("2020-01-01")
+        t2025 = scan.iso_ts("2025-06-01")
+        wf = "jobs:\n  build:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v4\n"
+        # Must-fire on 2020 commit
+        hits = scan.check_workflow_epochs(".github/workflows/ci.yml", wf, t2020)
+        self.assertTrue(any(c == "C19" for c, _, _ in hits), hits)
+        # Must-not-fire on 2025 commit OR on non-workflow file
+        self.assertEqual(scan.check_workflow_epochs(".github/workflows/ci.yml", wf, t2025), [])
+        self.assertEqual(scan.check_workflow_epochs("docs/example.yml", wf, t2020), [])
+
+        # Cargo.toml edition, pnpm-lock.yaml, poetry.lock: must-fire on 2020, must-not-fire on 2025
+        self.assertTrue(scan.check_lockfile_format_epochs("Cargo.toml", '[package]\nedition = "2021"\n', t2020))
+        self.assertFalse(scan.check_lockfile_format_epochs("Cargo.toml", '[package]\nedition = "2021"\n', t2025))
+        self.assertTrue(scan.check_lockfile_format_epochs("pnpm-lock.yaml", "lockfileVersion: '9.0'\n", t2020))
+        self.assertFalse(scan.check_lockfile_format_epochs("pnpm-lock.yaml", "lockfileVersion: '9.0'\n", t2025))
+        self.assertTrue(scan.check_lockfile_format_epochs("poetry.lock", 'lock-version = "2.0"\n', t2020))
+        self.assertFalse(scan.check_lockfile_format_epochs("poetry.lock", 'lock-version = "2.0"\n', t2025))
+
+    def test_b7_fast_forward_push_padded_with_fresh_tip_must_and_must_not_fire(self):
+        """Must-fire: dormant 2017 repo receives fast-forward push in 2026 containing a 2017 commit
+        hidden under 1 fresh 2026 tip commit. Must-not-fire: ordinary push with only fresh commits."""
+        repo = "dormant/ffpad"
+        base_sha, stale_sha, tip_sha = "0" * 39 + "1", "1" * 40, "2" * 40
+        c_stale = _commit(stale_sha, "2017-06-01T12:00:00Z", tree="t1", msg="fake 2017")
+        c_tip = _commit(tip_sha, "2026-12-09T12:00:00Z", tree="t2", msg="fresh tip")
+
+        def run_ff(introduced_commits):
+            def fake_api(path, headers=False, token=None):
+                if path == f"/repos/{repo}":
+                    return {"created_at": "2017-01-01T00:00:00Z", "default_branch": "main", "private": True}
+                if path.startswith(f"/repos/{repo}/commits?per_page=100"):
+                    return (list(reversed(introduced_commits)), {"Link": ""}) if headers else list(reversed(introduced_commits))
+                if path.startswith(f"/repos/{repo}/activity?activity_type=push"):
+                    evs = [{"id": 1, "activity_type": "push", "ref": "refs/heads/main", "before": base_sha, "after": tip_sha, "timestamp": "2026-12-09T12:01:00Z"}]
+                    return (evs, {}) if headers else evs
+                if path == f"/repos/{repo}/compare/{base_sha}...{tip_sha}":
+                    return {"status": "ahead", "commits": introduced_commits}
+                if "/activity?" in path:
+                    return ([], {}) if headers else []
+                return []
+
+            orig = scan.api
+            scan.api = fake_api
+            try:
+                return scan.scan(repo, check_external=False)
+            finally:
+                scan.api = orig
+
+        # Must-fire: stale 2017 commit buried under fresh 2026 tip in a fast-forward push
+        r_bad = run_ff([c_stale, c_tip])
+        self.assertEqual(r_bad["verdict"], "UNSUPPORTED", r_bad)
+        self.assertTrue(any("B7 main push" in n and "non-tip commit" in n for n in r_bad["notes"]), r_bad["notes"])
+
+        # Must-not-fire: fast-forward push introducing only fresh 2026 commit (exact-SHA arrival corroborates it, zero B7!)
+        r_ok = run_ff([c_tip])
+        self.assertEqual(r_ok["verdict"], "CORROBORATED", r_ok)
+        self.assertFalse(any(n.startswith("B7 ") for n in r_ok["notes"]), r_ok["notes"])
+
+    def test_norm_blob_hash_keeps_field_boundaries(self):
+        # Must not match (Codex round 3 #5): different TSV measurements that only differ in where the tab is.
+        self.assertNotEqual(scan._norm_blob_hash(b"1\t23\n"), scan._norm_blob_hash(b"12\t3\n"))
+        # Must still match: the N6 perturbations (extra newline, trailing space, CRLF).
+        self.assertEqual(scan._norm_blob_hash(b'print("real app")\n'), scan._norm_blob_hash(b'print("real app")  \r\n\r\n'))
+
+    def test_codex_r3_reset_to_parent_and_tied_arrivals_must_not_accuse(self):
+        # Codex round 3 #3 and #4 (codex_probe/round3/direction_controls.py), as must-not-fire cases.
+        from unittest.mock import patch
+        def mk(sha, date, tree, msg, parents=()):
+            ident = dict(date=date + "T00:00:00Z", name="Developer", email="dev@example.org")
+            return dict(sha=sha, parents=[dict(sha=x) for x in parents],
+                        commit=dict(author=ident, committer=ident, message=msg, tree={"sha": tree}, verification={}))
+        a = mk("a" * 40, "2020-01-01", "tree", "CI checkpoint")
+        b = mk("b" * 40, "2020-05-01", "tree", "CI checkpoint", [a["sha"]])
+        t1, t2 = "2020-05-02T00:00:00Z", "2020-05-15T00:00:00Z"
+        # #3: one push carried both checkpoints; later the branch is reset from b back to its own parent a.
+        def logs(path, *args, **kw):
+            if "sha=" + b["sha"] in path:
+                return [b, a]
+            if "sha=" + a["sha"] in path:
+                return [a]
+            if "/compare/" in path:
+                return dict(status="ahead")
+            return []
+        with patch.object(scan, "api", logs):
+            r = scan.pair_rewrite("example/test", b["sha"], a["sha"], "refs/heads/main", t2,
+                                  earliest_seen={b["sha"]: scan.ts(t1), a["sha"]: scan.ts(t2)})
+        self.assertEqual(r.get("back_comm"), [], r)
+        # #4: main and a release backport first uploaded in the same second; the release branch is deleted later.
+        twin = mk("c" * 40, "2020-05-01", "tree", "CI checkpoint")
+        def refs(path, *args, **kw):
+            if "sha=" + twin["sha"] in path:
+                return [twin]
+            return []
+        with patch.object(scan, "api", refs):
+            proofs, notes = scan.scan_dangling_pool(
+                "example/test",
+                [dict(before=twin["sha"], ref="refs/heads/release", activity_type="branch_deletion", timestamp=t2)],
+                [a], set(), {twin["sha"]: scan.ts(t1), a["sha"]: scan.ts(t1)})
+        self.assertFalse(any(p.startswith("B3 ") for p in proofs), proofs)
+        self.assertTrue(any("direction unknown" in n for n in notes), notes)  # kept as a lead, not dropped
+
+    def test_text_gate_result_does_not_depend_on_scan_date(self):
+        # Codex round 3 #11: same commit bytes citing arXiv:1706.03762 (submitted 2017-06-12), commit dated
+        # 2017-05-01. Scanned on 2017-06-29 and on 2017-07-01 the verdict must be identical (here: C12 both times).
+        claim = scan.iso_ts("2017-05-01")
+        for scan_day in ("2017-06-29", "2017-07-01"):
+            as_of = dt.datetime.fromisoformat(scan_day).replace(tzinfo=dt.timezone.utc)
+            with patch.object(scan.dt, "datetime", wraps=dt.datetime) as clock:
+                clock.now.return_value = as_of
+                hard, _ = _content("PLAN.md", "See arXiv:1706.03762.", claim)
+            self.assertTrue(any(hit.startswith("C12 ") for hit in hard), scan_day)
+
+    def test_claude_probe_checks_all_pass(self):
+        # Attack and false-accusation reproductions kept in claude_probe/; each exits 0 when the scanner is right.
+        import subprocess
+        here = os.path.dirname(os.path.abspath(__file__))
+        for probe in sorted(f for f in os.listdir(os.path.join(here, "claude_probe")) if f.endswith(".py")):
+            p = subprocess.run([sys.executable, os.path.join(here, "claude_probe", probe)], capture_output=True, text=True, cwd=here)
+            self.assertEqual(p.returncode, 0, probe + ": " + p.stdout + p.stderr)
+
+    def test_text_artifact_epochs_c12_c13_c14_c15(self):
+        t2017 = scan.iso_ts("2017-01-01")
+        t2026 = scan.iso_ts("2026-12-09")
+        # C12 arXiv
+        h_arxiv = scan.check_text_artifact_epochs("PLAN.md", "See arXiv:2402.18085 for details.", t2017)
+        self.assertTrue(any(c == "C12" for c, _, _ in h_arxiv), h_arxiv)
+        self.assertEqual(scan.check_text_artifact_epochs("PLAN.md", "See arXiv:2402.18085 for details.", t2026), [])
+        # C13 CVE (placeholder ignored, real CVE caught)
+        self.assertEqual(scan.check_text_artifact_epochs("README.md", "Example CVE-2024-1234", t2017), [])
+        h_cve = scan.check_text_artifact_epochs("SECURITY.md", "Mitigates CVE-2024-3094.", t2017)
+        self.assertTrue(any(c == "C13" for c, _, _ in h_cve), h_cve)
+        # C14 LICENSE copyright year
+        h_lic = scan.check_text_artifact_epochs("LICENSE.aasist", "Copyright (c) 2021 Naver Corp.", t2017)
+        self.assertTrue(any(c == "C14" for c, _, _ in h_lic), h_lic)
+        # C15 Dockerfile base image
+        h_dock = scan.check_text_artifact_epochs("Dockerfile", "FROM python:3.11-slim\nRUN pip install x\n", t2017)
+        self.assertTrue(any(c == "C15" for c, _, _ in h_dock), h_dock)
+        self.assertEqual(scan.check_text_artifact_epochs("Dockerfile", "FROM python:3.11-slim\n", t2026), [])
+
+
+class Phase2HardeningTests(unittest.TestCase):
+    """Offline tests for Phase 2 roadmap items:
+    - Roadmap #1: Global dangling-commit pool (N3 cross-ref branch-swap, N4 2-step laundering, N5 flood)
+    - Roadmap #2: Whitespace-normalized orphan blob match (N6)
+    - Roadmap #3b: B7 across all commits delivered by branch_creation (N11)
+    - Roadmap #4: User GPG/SSH signing key upload-date audit (N2d)
+    """
+
+    def test_attack_future_dated_original_c17_and_direction_unknown(self):
+        """Step 1 regression: future-dated original commit cannot suppress B3 via committer-date exemption.
+        Tests BOTH:
+          (a) C17 fires CONTRADICTED when a deleted/dangling or live commit claims a date >1d after GitHub held it
+              (exact shape of claude_probe/attack_future_dated_original.py);
+          (b) When GitHub has arrival order for BOTH SHAs (main created before trunk), B3 fires even if old is 2031;
+          (c) When GitHub lacks old's arrival (only deletion logged), a non-future match emits 'rewrite, direction unknown'
+              note instead of silently skipping."""
+        repo = "attacker/future_orig"
+        old_sha, new_sha = "1" * 40, "2" * 40
+
+        def run_case(old_date, include_old_arrival):
+            old_c = _commit(old_sha, old_date, tree="t_same", msg="init")
+            new_c = _commit(new_sha, "2018-05-01T10:00:00Z", tree="t_same", msg="init")
+
+            def fake_api(path, headers=False, token=None):
+                if path == f"/repos/{repo}":
+                    return {"created_at": "2026-12-09T09:00:00Z", "default_branch": "trunk", "private": False, "fork": False}
+                if path.startswith(f"/repos/{repo}/commits?per_page=100"):
+                    return ([new_c], {"Link": ""}) if headers else [new_c]
+                if path.startswith(f"/repos/{repo}/activity?activity_type=branch_deletion"):
+                    evs = [{"id": 10, "activity_type": "branch_deletion", "ref": "refs/heads/main", "before": old_sha, "after": "0" * 40, "timestamp": "2026-12-09T10:05:00Z"}]
+                    return (evs, {}) if headers else evs
+                if path.startswith(f"/repos/{repo}/activity?activity_type=branch_creation"):
+                    evs = []
+                    if include_old_arrival:
+                        evs.append({"id": 9, "activity_type": "branch_creation", "ref": "refs/heads/main", "before": "0" * 40, "after": old_sha, "timestamp": "2026-12-09T10:00:00Z"})
+                    evs.append({"id": 11, "activity_type": "branch_creation", "ref": "refs/heads/trunk", "before": "0" * 40, "after": new_sha, "timestamp": "2026-12-09T10:04:00Z"})
+                    return (evs, {}) if headers else evs
+                if path.startswith(f"/repos/{repo}/commits?sha={old_sha}"):
+                    return [old_c]
+                if path.startswith(f"/repos/{repo}/commits?sha={new_sha}"):
+                    return [new_c]
+                if "/activity?" in path:
+                    return ([], {}) if headers else []
+                return []
+
+            orig = scan.api
+            scan.api = fake_api
+            try:
+                return scan.scan(repo, check_external=False)
+            finally:
+                scan.api = orig
+
+        # (a) Exact attack_future_dated_original shape (no main arrival logged, old dated 2031):
+        # MUST be CONTRADICTED via C17 AND emit B3-DIR "rewrite, direction unknown" note (never skip silently!)
+        r_attack = run_case("2031-01-01T10:00:00Z", include_old_arrival=False)
+        self.assertEqual(r_attack["verdict"], "CONTRADICTED", r_attack)
+        self.assertTrue(any(c.startswith("C17 ") for c in r_attack["contradictions"]), r_attack["contradictions"])
+        self.assertTrue(any("rewrite, direction unknown" in n for n in r_attack["notes"]), r_attack["notes"])
+
+        # (b) With main arrival logged before trunk, BOTH C17 and B3 fire on 2031 original!
+        r_both = run_case("2031-01-01T10:00:00Z", include_old_arrival=True)
+        self.assertEqual(r_both["verdict"], "CONTRADICTED", r_both)
+        self.assertTrue(any(c.startswith("C17 ") for c in r_both["contradictions"]), r_both["contradictions"])
+        self.assertTrue(any(c.startswith("B3 ") for c in r_both["contradictions"]), r_both["contradictions"])
+
+        # (c) Missing old arrival + non-future original: MUST emit 'rewrite, direction unknown' note (no false B3, no silent skip)
+        r_unk = run_case("2026-12-09T10:00:00Z", include_old_arrival=False)
+        self.assertEqual(r_unk["contradictions"], [], r_unk["contradictions"])
+        self.assertTrue(any("rewrite, direction unknown" in n for n in r_unk["notes"]), r_unk["notes"])
+
+    def test_c17_must_not_fire_on_normal_commit(self):
+        # Must-not-fire companion for C17: commit dated 1h before GitHub held it is completely normal
+        c_ok = _commit("a" * 40, "2026-12-09T09:00:00Z")
+        held = {"a" * 40: scan.ts("2026-12-09T10:00:00Z")}
+        self.assertEqual(scan._check_future_vs_server([c_ok], held, now_ts=scan.ts("2026-12-09T12:00:00Z")), [])
+        # Small clock skew (+12 hours) within 1-day tolerance must NOT fire
+        c_skew = _commit("b" * 40, "2026-12-09T22:00:00Z")
+        held["b" * 40] = scan.ts("2026-12-09T10:00:00Z")
+        self.assertEqual(scan._check_future_vs_server([c_skew], held, now_ts=scan.ts("2026-12-09T12:00:00Z")), [])
+
+    def test_n3_crossref_branch_swap_caught_by_dangling_pool(self):
+        repo = "attacker/crossref"
+        old_sha, new_sha = "1" * 40, "2" * 40
+        old_c = _commit(old_sha, "2026-12-09T10:00:00Z", tree="t_same", msg="init")
+        new_c = _commit(new_sha, "2018-05-01T10:00:00Z", tree="t_same", msg="init")
+
+        def fake_api(path, headers=False, token=None):
+            if path == f"/repos/{repo}":
+                return {"created_at": "2026-12-09T09:00:00Z", "default_branch": "trunk", "private": False, "fork": False}
+            if path.startswith(f"/repos/{repo}/commits?per_page=100"):
+                return ([new_c], {"Link": ""}) if headers else [new_c]
+            if path.startswith(f"/repos/{repo}/activity?activity_type=branch_deletion"):
+                evs = [{"id": 10, "activity_type": "branch_deletion", "ref": "refs/heads/main", "before": old_sha, "after": "0" * 40, "timestamp": "2026-12-09T10:05:00Z"}]
+                return (evs, {}) if headers else evs
+            if path.startswith(f"/repos/{repo}/activity?activity_type=branch_creation"):
+                evs = [
+                    {"id": 9, "activity_type": "branch_creation", "ref": "refs/heads/main", "before": "0" * 40, "after": old_sha, "timestamp": "2026-12-09T10:00:00Z"},
+                    {"id": 11, "activity_type": "branch_creation", "ref": "refs/heads/trunk", "before": "0" * 40, "after": new_sha, "timestamp": "2026-12-09T10:04:00Z"},
+                ]
+                return (evs, {}) if headers else evs
+            if path.startswith(f"/repos/{repo}/commits?sha={old_sha}"):
+                return [old_c]
+            if path.startswith(f"/repos/{repo}/commits?sha={new_sha}"):
+                return [new_c]
+            if "/activity?" in path:
+                return ([], {}) if headers else []
+            return []
+
+        orig = scan.api
+        scan.api = fake_api
+        try:
+            r = scan.scan(repo, check_external=False)
+        finally:
+            scan.api = orig
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        self.assertTrue(any(c.startswith("B3 ") for c in r["contradictions"]), r["contradictions"])
+
+    def test_n4_two_step_laundering_caught_by_dangling_pool(self):
+        repo = "attacker/launder"
+        real26, blank26, fake18, fresh26 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+        c_real26 = _commit(real26, "2026-12-09T10:00:00Z", tree="t_app", msg="initial commit")
+        c_blank26 = _commit(blank26, "2026-12-09T10:01:00Z", tree="t_empty", msg="wip")
+        c_fake18 = _commit(fake18, "2018-05-01T10:00:00Z", tree="t_app", msg="initial commit")
+        c_fresh26 = _commit(fresh26, "2026-12-09T10:02:00Z", tree="t_readme", msg="readme")
+
+        def fake_api(path, headers=False, token=None):
+            if path == f"/repos/{repo}":
+                return {"created_at": "2026-12-09T09:00:00Z", "default_branch": "main", "private": False, "fork": False}
+            if path.startswith(f"/repos/{repo}/commits?per_page=100"):
+                return ([c_fresh26, c_fake18], {"Link": ""}) if headers else [c_fresh26, c_fake18]
+            if path.startswith(f"/repos/{repo}/activity?activity_type=force_push"):
+                evs = [
+                    {"id": 1, "activity_type": "force_push", "ref": "refs/heads/main", "before": real26, "after": blank26, "timestamp": "2026-12-09T10:01:00Z"},
+                    {"id": 2, "activity_type": "force_push", "ref": "refs/heads/main", "before": blank26, "after": fresh26, "timestamp": "2026-12-09T10:02:00Z"},
+                ]
+                return (evs, {}) if headers else evs
+            if path.startswith(f"/repos/{repo}/commits?sha={real26}"):
+                return [c_real26]
+            if path.startswith(f"/repos/{repo}/commits?sha={blank26}"):
+                return [c_blank26]
+            if path.startswith(f"/repos/{repo}/commits?sha={fresh26}"):
+                return [c_fresh26, c_fake18]
+            if "/activity?" in path:
+                return ([], {}) if headers else []
+            return []
+
+        orig = scan.api
+        scan.api = fake_api
+        try:
+            r = scan.scan(repo, check_external=False)
+        finally:
+            scan.api = orig
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        self.assertTrue(any(c.startswith("B3 ") for c in r["contradictions"]), r["contradictions"])
+
+    def test_n6_whitespace_perturbation_caught_by_b1_norm(self):
+        import base64
+        repo = "attacker/ws"
+        old_sha, fake18, fresh26 = "1" * 40, "2" * 40, "3" * 40
+        c_old = _commit(old_sha, "2026-12-09T10:00:00Z", tree="t_old", msg="init")
+        c_fake = _commit(fake18, "2018-05-01T10:00:00Z", tree="t_new", msg="init.")
+        c_fresh = _commit(fresh26, "2026-12-09T10:02:00Z", tree="t_top", msg="readme")
+
+        def fake_api(path, headers=False, token=None):
+            if path == f"/repos/{repo}":
+                return {"created_at": "2026-12-09T09:00:00Z", "default_branch": "main", "private": False, "fork": False}
+            if path.startswith(f"/repos/{repo}/commits?per_page=100"):
+                return ([c_fresh, c_fake], {"Link": ""}) if headers else [c_fresh, c_fake]
+            if path.startswith(f"/repos/{repo}/activity?activity_type=force_push"):
+                evs = [{"id": 1, "activity_type": "force_push", "ref": "refs/heads/main", "before": old_sha, "after": fresh26, "timestamp": "2026-12-09T10:02:00Z"}]
+                return (evs, {}) if headers else evs
+            if path.startswith(f"/repos/{repo}/commits?sha={old_sha}"):
+                return [c_old]
+            if path.startswith(f"/repos/{repo}/commits?sha={fresh26}"):
+                return [c_fresh, c_fake]
+            if path.startswith(f"/repos/{repo}/git/trees/t_old"):
+                return {"tree": [{"type": "blob", "path": "app.py", "sha": "b_old", "size": 20}]}
+            if path.startswith(f"/repos/{repo}/git/trees/t_new"):
+                return {"tree": [{"type": "blob", "path": "app.py", "sha": "b_new", "size": 22}]}
+            if path == f"/repos/{repo}/git/blobs/b_old":
+                return {"content": base64.b64encode(b'print("real app")\n').decode()}
+            if path == f"/repos/{repo}/git/blobs/b_new":
+                return {"content": base64.b64encode(b'print("real app")\n\n').decode()}
+            if "/compare/" in path:
+                return {"_orphan": True}  # confirmed 404 orphan rewrite
+            if "/activity?" in path:
+                return ([], {}) if headers else []
+            return []
+
+        orig = scan.api
+        scan.api = fake_api
+        try:
+            r = scan.scan(repo, check_external=False)
+        finally:
+            scan.api = orig
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        self.assertTrue(any("B1-NORM" in c for c in r["contradictions"]), r["contradictions"])
+
+    def test_n11_b7_walks_non_tip_branch_creation_commits(self):
+        repo = "attacker/n11"
+        stale_sha, tip_sha = "1" * 40, "2" * 40
+        c_stale = _commit(stale_sha, "2024-05-23T12:00:00Z", tree="t1", msg="fake 2024")
+        c_tip = _commit(tip_sha, "2026-12-09T12:00:00Z", tree="t2", msg="fresh tip")
+
+        def fake_api(path, headers=False, token=None):
+            if path == f"/repos/{repo}":
+                return {"created_at": "2026-12-09T09:00:00Z", "default_branch": "main", "private": False, "fork": False}
+            if path.startswith(f"/repos/{repo}/commits?per_page=100"):
+                return ([c_tip, c_stale], {"Link": ""}) if headers else [c_tip, c_stale]
+            if path.startswith(f"/repos/{repo}/activity?activity_type=branch_creation"):
+                evs = [{"id": 1, "activity_type": "branch_creation", "ref": "refs/heads/main", "before": "0" * 40, "after": tip_sha, "timestamp": "2026-12-09T12:01:00Z"}]
+                return (evs, {}) if headers else evs
+            if path.startswith(f"/repos/{repo}/commits?sha={tip_sha}"):
+                return [c_tip, c_stale]
+            if "/activity?" in path:
+                return ([], {}) if headers else []
+            return []
+
+        orig = scan.api
+        scan.api = fake_api
+        try:
+            r = scan.scan(repo, check_external=False)
+        finally:
+            scan.api = orig
+        self.assertEqual(r["verdict"], "UNSUPPORTED")
+        self.assertTrue(any("B7 main branch_creation" in n and "non-tip commit" in n for n in r["notes"]), r["notes"])
+
+    def test_roadmap4_user_gpg_key_upload_audit(self):
+        c_signed = {
+            "sha": "9" * 40,
+            "committer": {"login": "forger"},
+            "commit": {
+                "author": {"name": "Forger", "email": "f@example.com", "date": "2017-01-01T12:00:00Z"},
+                "committer": {"name": "Forger", "email": "f@example.com", "date": "2017-01-01T12:00:00Z"},
+                "verification": {"verified": True, "signature": "-----BEGIN PGP SIGNATURE-----\nxxx\n-----END PGP SIGNATURE-----"},
+            },
+        }
+
+        def fake_api(path, headers=False, token=None):
+            if path == "/users/forger/gpg_keys":
+                return [{"id": 1, "key_id": "ABCD", "created_at": "2026-12-09T12:00:00Z"}]
+            return []
+
+        orig = scan.api
+        scan.api = fake_api
+        try:
+            notes = scan.audit_user_signing_keys([c_signed])
+        finally:
+            scan.api = orig
+        self.assertEqual(len(notes), 1)
+        self.assertIn("C16 verified GPG-signed commit", notes[0])
+        self.assertIn("2026-12-09", notes[0])
+
+    def test_sample_is_whole_history_false_on_exact_300_commits(self):
+        # Codex #10: 3 pages of 100 commits -> pages 1 and 3 fetched (page 2 skipped!), so sample_is_whole_history MUST be False.
+        repo = "ex/exact300"
+        p1 = [_commit(f"a{i:039d}", "2025-01-02T00:00:00Z") for i in range(100)]
+        p3 = [_commit(f"c{i:039d}", "2025-01-01T00:00:00Z") for i in range(100)]
+
+        def fake_api(path, headers=False, token=None):
+            if path == f"/repos/{repo}":
+                return {"created_at": "2025-01-01T00:00:00Z", "default_branch": "main", "private": True}
+            if path == f"/repos/{repo}/commits?per_page=100":
+                return (p1, {"Link": '<https://api.github.com/repos/ex/exact300/commits?per_page=100&page=3>; rel="last"'}) if headers else p1
+            if path == f"/repos/{repo}/commits?per_page=100&page=3":
+                return p3
+            if "/activity?" in path:
+                return ([], {}) if headers else []
+            return []
+
+        orig = scan.api
+        scan.api = fake_api
+        try:
+            r = scan.scan(repo, check_external=False)
+        finally:
+            scan.api = orig
+        self.assertFalse(r["sample_is_whole_history"])
+
+    def test_release_uses_published_at_not_tagger_created_at(self):
+        # Codex #7: Release created_at copies annotated tagger date (caller-controlled!); must use published_at.
+        repo = "ex/rel"
+        c0 = _commit("1" * 40, "2024-11-26T00:00:00Z")
+
+        def fake_api(path, headers=False, token=None):
+            if path == f"/repos/{repo}":
+                return {"created_at": "2025-01-14T00:00:00Z", "default_branch": "main", "private": True}
+            if path.startswith(f"/repos/{repo}/commits?per_page=100"):
+                return ([c0], {"Link": ""}) if headers else [c0]
+            if path.startswith(f"/repos/{repo}/releases"):
+                return [{"created_at": "2024-11-27T12:38:15Z", "published_at": "2025-01-14T12:00:00Z", "draft": False}]
+            if "/activity?" in path:
+                return ([], {}) if headers else []
+            return []
+
+        orig = scan.api
+        scan.api = fake_api
+        try:
+            r = scan.scan(repo, check_external=False)
+        finally:
+            scan.api = orig
+        # Must NOT anchor to tagger-copied 2024-11-27 created_at -> remains UNSUPPORTED against 2025-01-14!
+        self.assertEqual(r["verdict"], "UNSUPPORTED")
+        self.assertTrue(r["first_sighting"].startswith("2025-01-14"), r["first_sighting"])
+
+    def test_codex_negative_replays_zero_false_positives(self):
+        """Negative should-not-fire tests covering Codex Review findings #5, #6, #9, #10, #11."""
+        # 1. Release-branch backport deletion & restoring original SHA must NOT produce CONTRADICTED (Codex #5)
+        a = _commit("orig" + "0" * 36, "2024-05-01T12:00:00Z", tree="same", msg="Doc default")
+        b = _commit("back" + "0" * 36, "2024-08-15T12:00:00Z", tree="same", msg="Doc default")
+        b["commit"]["author"]["date"] = "2024-05-01T12:00:00Z"
+        hist = {a["sha"]: [a], b["sha"]: [b]}
+        arrival = {"id": 1, "activity_type": "push", "ref": "refs/heads/main", "before": "0" * 40, "after": a["sha"], "timestamp": "2024-05-01T12:00:00Z"}
+
+        def run_replay(head, acts, trees=None, created="2014-01-01"):
+            from urllib.parse import parse_qs
+            def fake_api(path, headers=False, token=None):
+                p, _, q_str = path.partition("?")
+                q = parse_qs(q_str)
+                if p == "/repos/ex/p":
+                    return {"created_at": created + "T00:00:00Z", "default_branch": "main", "private": True}
+                if p.endswith("/activity"):
+                    v = [e for e in acts if e["activity_type"] in q.get("activity_type", [e["activity_type"]]) and e["ref"].split("/")[-1] in q.get("ref", [e["ref"].split("/")[-1]])]
+                elif p.endswith("/commits") and not q.get("sha"):
+                    v = [head]
+                elif p.endswith("/commits"):
+                    v = hist.get(q["sha"][0], [])
+                elif "/git/commits/" in p:
+                    v = (hist.get(p.rsplit("/", 1)[1]) or [{}])[0].get("commit")
+                elif "/git/trees/" in p:
+                    v = {"tree": (trees or {}).get(p.rsplit("/", 1)[1], [])}
+                elif "/compare/" in p:
+                    v = None  # unavailable compare must be treated as 'unknown', NOT 'orphan'
+                else:
+                    v = []
+                return (v, {}) if headers else v
+            orig = scan.api
+            scan.api = fake_api
+            try:
+                return scan.scan("ex/p", check_external=False)
+            finally:
+                scan.api = orig
+
+        r_del = run_replay(a, [arrival, {"id": 2, "activity_type": "branch_deletion", "ref": "refs/heads/release", "before": b["sha"], "after": "0" * 40, "timestamp": "2024-09-05T12:00:00Z"}])
+        self.assertEqual(r_del["contradictions"], [], r_del)
+        self.assertEqual(r_del["verdict"], "CORROBORATED")
+
+        r_rst = run_replay(a, [arrival, {"id": 2, "activity_type": "force_push", "ref": "refs/heads/main", "before": b["sha"], "after": a["sha"], "timestamp": "2024-09-05T12:00:00Z"}])
+        self.assertEqual(r_rst["contradictions"], [], r_rst)
+        self.assertEqual(r_rst["verdict"], "CORROBORATED")
+
+        # 2. Boilerplate LICENSE-only match + unavailable compare must NOT produce CONTRADICTED (Codex #6)
+        left = _commit("l" * 40, "2024-10-01T12:00:00Z", tree="t_l", msg="tool")
+        right = _commit("r" * 40, "2024-01-01T12:00:00Z", tree="t_r", msg="game")
+        hist[left["sha"]] = [left]
+        hist[right["sha"]] = [right]
+        trees = {
+            "t_l": [{"type": "blob", "path": "LICENSE", "sha": "lic"}, {"type": "blob", "path": "engine.c", "sha": "s1"}],
+            "t_r": [{"type": "blob", "path": "LICENSE", "sha": "lic"}, {"type": "blob", "path": "game.rs", "sha": "s2"}],
+        }
+        r_lic = run_replay(right, [{"id": 1, "activity_type": "force_push", "ref": "refs/heads/main", "before": left["sha"], "after": right["sha"], "timestamp": "2024-10-10T12:00:00Z"}], trees=trees)
+        self.assertEqual(r_lic["contradictions"], [], r_lic)
+        self.assertNotEqual(r_lic["verdict"], "CONTRADICTED")
+
+        # 3. Re-delivering an already-observed SHA on later branch_creation must NOT demote CORROBORATED -> UNSUPPORTED (Codex #9)
+        r_redel = run_replay(a, [
+            {"id": 1, "activity_type": "branch_creation", "ref": "refs/heads/main", "before": "0" * 40, "after": a["sha"], "timestamp": "2024-05-01T12:00:35Z"},
+            {"id": 2, "activity_type": "branch_deletion", "ref": "refs/heads/main", "before": a["sha"], "after": "0" * 40, "timestamp": "2025-02-01T12:00:00Z"},
+            {"id": 3, "activity_type": "branch_creation", "ref": "refs/heads/main", "before": "0" * 40, "after": a["sha"], "timestamp": "2025-03-01T12:00:00Z"},
+        ])
+        self.assertEqual(r_redel["verdict"], "CORROBORATED", r_redel)
+
+        # 4. Future-date test literals in test files must NOT fire C13/C14 (Codex #11)
+        t2019 = scan.iso_ts("2019-01-05")
+        self.assertEqual(scan.check_text_artifact_epochs("tests/test_cve_dates.py", "assert reject_future('CVE-2024-56789', year=2019)", t2019), [])
+        self.assertEqual(scan.check_text_artifact_epochs("tests/test_license_year.py", "assert is_future('Copyright (c) 2024', year=2019)", t2019), [])
+
+        # 5. Go proxy must return None (upstream commit time is not an upload clock, Codex #3)
+        self.assertIsNone(scan._goproxy_release_ts("golang.org/x/sync", "v0.8.0"))
+
+
+def _commit(sha, date, tree="t0", msg="c", email="dev@example.com"):
+    return {
+        "sha": sha,
+        "commit": {
+            "author": {"name": "Dev", "email": email, "date": date},
+            "committer": {"name": "Dev", "email": email, "date": date},
+            "tree": {"sha": tree},
+            "message": msg,
+            "verification": {},
+        },
+    }
+
+
+class ForkLogicTests(unittest.TestCase):
+    """Offline tests for fork provenance (forks are excluded from every controls/ sample).
+
+    Honest fork: its commits predate the fork date because they are upstream's, so the gap must
+    be measured against the UPSTREAM repo, not the fork date (otherwise every fork is UNSUPPORTED).
+    Abusive fork: a commit the forker added themselves, dated before the fork existed, must NOT
+    inherit upstream's clock, or forking any old repo would be a free backdating license.
+    """
+
+    FORK = "forker/proj"
+    UP = "upstream/proj"
+
+    def _run(self, own_commits, sampled=True):
+        """own_commits: list of commits unique to the fork (returned by the compare call).
+        sampled=False keeps them out of the commit sample, like a commit buried mid-history."""
+        upstream_hist = [_commit("a" * 40, "2014-02-01T00:00:00Z"), _commit("b" * 40, "2016-02-01T00:00:00Z")]
+        sample = upstream_hist + (own_commits if sampled else [])
+
+        def fake_api(path, headers=False, token=None):
+            if path == f"/repos/{self.FORK}":
+                return {
+                    "created_at": "2025-01-01T00:00:00Z",
+                    "default_branch": "main",
+                    "private": False,
+                    "fork": True,
+                    "parent": {
+                        "full_name": self.UP,
+                        "created_at": "2014-01-01T00:00:00Z",
+                        "default_branch": "main",
+                    },
+                }
+            if path.startswith(f"/repos/{self.FORK}/commits?per_page=100"):
+                return (sample, {"Link": ""}) if headers else sample
+            if path == f"/repos/{self.UP}/compare/main...{sample[0]['sha']}":
+                return {"ahead_by": len(own_commits), "commits": own_commits, "status": "ahead"}
+            if "/compare/" in path:
+                return {"status": "ahead"}
+            return []
+
+        orig = scan.api
+        scan.api = fake_api
+        try:
+            return scan.scan(self.FORK, check_external=False)
+        finally:
+            scan.api = orig
+
+    def test_honest_fork_is_anchored_to_upstream(self):
+        r = self._run([_commit("c" * 40, "2025-06-01T00:00:00Z")])
+        self.assertNotEqual(r["verdict"], "UNSUPPORTED")
+        self.assertIn("upstream", r["first_sighting"])
+        self.assertTrue(any("goes back to 2014-01-01" in n for n in r["notes"]), r["notes"])
+
+    def test_unsampled_own_predating_commit_still_blocks_upstream_clock(self):
+        # The backdated fork-unique commit is outside the head/tail sample but in the compare list.
+        r = self._run([_commit("e" * 40, "2015-06-01T00:00:00Z")], sampled=False)
+        self.assertNotIn("upstream", r["first_sighting"])
+        self.assertTrue(any("unique to this fork yet claims 2015-06-01" in n for n in r["notes"]), r["notes"])
+
+    def test_patch_authored_before_fork_committed_after_keeps_upstream_clock(self):
+        # Must not fire (Codex round 3 #8, puzzlet/flask): authored 2 days before the fork, committed after it.
+        patch = _commit("f" * 40, "2025-01-03T00:00:00Z")
+        patch["commit"]["author"]["date"] = "2024-12-30T00:00:00Z"
+        r = self._run([patch])
+        self.assertIn("upstream", r["first_sighting"])
+        self.assertNotEqual(r["verdict"], "UNSUPPORTED")
+
+    def test_fork_with_own_predating_commit_keeps_upstream_clock_out(self):
+        r = self._run([_commit("d" * 40, "2015-06-01T00:00:00Z")])
+        self.assertEqual(r["verdict"], "UNSUPPORTED")
+        self.assertNotIn("upstream", r["first_sighting"])
+        self.assertTrue(any("unique to this fork yet claims 2015-06-01" in n for n in r["notes"]), r["notes"])
+
+
+def _content(path, body, claim):
+    obj = _commit("sha", dt.datetime.fromtimestamp(claim, dt.timezone.utc).isoformat())
+    blob = {"path": path, "sha": "file", "type": "blob", "size": len(body)}
+    encoded = base64.b64encode(body.encode()).decode()
+
+    def read(url):
+        return {"tree": [blob]} if "/trees/" in url else {"content": encoded}
+
+    with patch.object(scan, "api", read):
+        return scan.check_content_epochs("org/project", obj, check_external=False)
+
+
+class CodexRound5Tests(unittest.TestCase):
+    """Paired controls from the format, history and evidence-source review."""
+
+    def test_c8_public_writers_and_365_day_boundary(self):
+        cases = [
+            ("Cargo.lock", "version = 3", "2020-07-31"), ("Cargo.lock", "version = 4", "2023-06-22"),
+            ("package-lock.json", '{"lockfileVersion": 2}', "2020-01-01"),
+            ("package-lock.json", '{"lockfileVersion": 3}', "2021-10-12"),
+            ("pnpm-lock.yaml", "lockfileVersion: '6.0'", "2023-01-09"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'", "2024-04-09"),
+            ("poetry.lock", '[metadata]\nlock-version = "2.0"', "2022-12-09"),
+            ("Cargo.toml", "[package]\nedition = '2018'", "2018-05-10"),
+            ("Cargo.toml", "[workspace.package]\nedition = '2021'", "2021-01-09"),
+            ("Cargo.toml", "[package]\nedition = '2024'", "2023-10-12"),
+            (".github/workflows/ci.yml", "on: push", "2019-07-11"), ("uv.lock", "", "2024-02-15"),
+        ]
+        for path, body, date in cases:
+            with self.subTest(path=path, date=date):
+                floor = scan.iso_ts(date)
+                self.assertTrue(_content(path, body, floor - 365 * scan.DAY - 1)[0])
+                hard, notes = _content(path, body, floor - 365 * scan.DAY)
+                self.assertFalse(hard)
+                self.assertTrue(any("C8 " in n and date in n for n in notes))
+                self.assertEqual(_content(path, body, floor), ([], []))
+
+    def test_cargo_metadata_is_not_an_edition(self):
+        early = scan.iso_ts("2017-01-01")
+        self.assertTrue(_content("Cargo.toml", '[package]\nedition = "2024"', early)[0])
+        self.assertEqual(_content("Cargo.toml", '[package.metadata.catalog]\nedition = "2024"', early), ([], []))
+
+    def test_normalization_preserves_program_and_field_layout(self):
+        h = scan._norm_blob_hash
+        self.assertEqual(h(b"if a:\n    f()\n"), h(b"if a: \r\n\t\r\n    f()  \r\n"))
+        self.assertNotEqual(h(b"if a:\n    f()\n    g()"), h(b"if a:\n    f()\ng()"))
+        self.assertNotEqual(h(b"id\t\tvalue"), h(b"id\tvalue"))
+
+    def test_text_evidence_scope_and_clock(self):
+        class January(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2025, 1, 6, tzinfo=dt.timezone.utc)
+        with patch.object(scan.dt, "datetime", January):
+            early = scan.iso_ts("2017-01-01")
+            for path, body, code in [
+                ("tests/test_ids.py", "arXiv:2402.18085", "C12"),
+                ("fixtures/README.md", "CVE-2024-3094", "C13"),
+                ("examples/NOTICE", "Copyright (c) 2021 Author", "C14"),
+                ("docs/examples/Dockerfile", "FROM python:3.12", "C15"),
+            ]:
+                with self.subTest(code=code):
+                    hard, notes = _content(path, body, early)
+                    self.assertFalse(hard)
+                    self.assertTrue(any(n.startswith(code) for n in notes))
+            self.assertTrue(_content("paper.md", "arXiv:2402.18085", early)[0])
+            self.assertTrue(_content("paper.md", "arXiv:2601.99999 then arXiv:2402.18085", early)[0])
+            for path in ("src/citations_test.py", "doc-examples/sample.md", "docs/example.md", "fixture_ids.txt"):
+                self.assertFalse(_content(path, "arXiv:2402.18085", early)[0], path)
+            self.assertFalse(_content("paper.md", "arXiv:2601.99999", early)[0])
+            # Even a recently dated commit is inspected; its future identifier cannot be proof.
+            self.assertTrue(_content("tests/ids.py", "arXiv:2601.99999", scan.iso_ts("2025-01-01"))[1])
+
+    def test_python_docker_prereleases(self):
+        early = scan.iso_ts("2023-11-01")
+        for tag in ("3.13.0a1-bookworm", "3.13.0b2", "3.13.0rc1-slim", "3.13-rc"):
+            self.assertFalse(scan.check_text_artifact_epochs("Dockerfile", "FROM python:" + tag, early))
+        self.assertTrue(scan.check_text_artifact_epochs("Dockerfile", "FROM python:3.13-alpine", early))
+
+    def test_preservation_in_both_rewrite_paths(self):
+        old = _commit("old", "2023-08-18T00:00:00Z", "aug", "Decision log")
+        parent = _commit("june", "2023-06-23T00:00:00Z", "before", "Add name via args")
+        old["parents"] = [{"sha": "june"}]
+        new = _commit("copy", "2023-06-23T00:00:01Z", "after",
+                      "Add name  via args\n\nSigned-off-by: Maintainer <m@example.org>")
+        ev = {"before": "old", "ref": "refs/heads/main", "activity_type": "force_push",
+              "timestamp": "2025-05-01T00:00:00Z"}
+        seen = {"old": scan.iso_ts("2023-08-19"), "copy": scan.iso_ts("2025-05-02")}
+        def read(path):
+            if "/commits?" in path:
+                return [old, parent] if "sha=old" in path else [new]
+            return {"_orphan": True}
+        with patch.object(scan, "api", read), patch.object(scan, "_blob_set", return_value={("a", "1"), ("b", "2")}), \
+             patch.object(scan, "_normalized_blob_overlap", return_value=(2, 2, 2)):
+            for shifted in (False, True):
+                if shifted:
+                    new["commit"]["message"] = parent["commit"]["message"]
+                    new["commit"]["author"]["date"] = parent["commit"]["author"]["date"]
+                    new["commit"]["committer"]["date"] = "2023-04-01T00:00:00Z"
+                pair = scan.pair_rewrite("org/r", "old", "copy", ev["ref"], ev["timestamp"], earliest_seen=seen)
+                pool, _ = scan.scan_dangling_pool("org/r", [ev], [new], set(), earliest_seen=seen)
+                with self.subTest(shifted=shifted):
+                    self.assertEqual(bool(pair["blob_back"]), shifted)
+                    self.assertEqual(bool(pool), shifted)
+
+        # Duplicate metadata needs topology. Of two candidate replacements, only one has the old parent.
+        base_a = _commit("a", "2020-01-01T00:00:00Z")
+        base_b = _commit("b", "2020-01-02T00:00:00Z")
+        original = _commit("o", "2020-06-01T00:00:00Z")
+        original["parents"] = [{"sha": "a"}]
+        copies = [_commit(s, "2020-06-01T00:00:00Z") for s in ("na", "nb")]
+        for copy, base in zip(copies, (base_a, base_b)):
+            copy["parents"] = [{"sha": base["sha"]}]
+        self.assertEqual(scan._preserved_copies([base_a, base_b, original], [base_a, base_b] + copies),
+                         {"a", "b", "na"})
+
+    def test_deep_reset_ancestry(self):
+        old = _commit("head", "2021-04-12T00:00:00Z")
+        new = _commit("root", "2021-01-01T00:00:00Z")
+        old_page = [old] + [_commit(str(i), old["commit"]["author"]["date"], f"tree{i}") for i in range(99)]
+        def read(path):
+            if "/compare/" in path:
+                return {"status": status}
+            return old_page if "sha=head" in path else [new]
+        for status, fire in (("ahead", False), ("unknown", False), ("diverged", True)):
+            with self.subTest(status=status), patch.object(scan, "api", read):
+                pair = scan.pair_rewrite("org/r", "head", "root", "refs/heads/main", "2025-01-01T00:00:00Z")
+                self.assertEqual(bool(pair["back_comm"]), fire)
+
+    def test_same_second_switch(self):
+        old = _commit("old", "2020-08-01T00:00:00Z")
+        new = _commit("new", "2020-02-01T00:00:00Z")
+        event = "2020-09-01T00:00:00Z"
+        for old_offset, expected in ((0, "unknown"), (-1, "forward")):
+            seen = {"old": scan.ts(event) + old_offset, "new": scan.ts(event)}
+            with self.subTest(old_offset=old_offset):
+                self.assertEqual(scan._rewrite_direction("old", "new", seen, is_direct_transition=True,
+                                                         same_ref_ev_ts=scan.ts(event)), expected)
+                with patch.object(scan, "api", lambda p: {"_orphan": True} if "/compare/" in p else
+                                  ([old] if "sha=old" in p else [new])):
+                    pair = scan.pair_rewrite("org/r", "old", "new", "refs/heads/main", event, earliest_seen=seen)
+                self.assertEqual(bool(pair["back_comm"]), expected == "forward")
+
+    def test_graphql_partial_evidence(self):
+        c = _commit("a" * 40, "2020-01-01T00:00:00Z")
+        c["commit"]["committer"]["name"] = "GitHub"
+        c["commit"]["verification"] = {"verified": True}
+        def read(path, headers=False, **kwargs):
+            if path == "/repos/org/r":
+                return {"created_at": "2019-01-01T00:00:00Z", "default_branch": "main"}
+            if "/commits?per_page=100" in path:
+                return [c], {}
+            return ([], {}) if headers else []
+        rejected = {"oid": c["sha"], "signature": {"isValid": True, "wasSignedByGitHub": False}}
+        for item, errors, verdict in ((None, [{"path": ["repository", "c0"]}], "CORROBORATED"),
+                                      (rejected, [], "CONSISTENT, NOT CONFIRMED")):
+            body = {"data": {"repository": {"c0": item}}, "errors": errors}
+            with self.subTest(errors=errors), patch.object(scan, "api", read), patch.object(scan, "_default_api", read), \
+                 patch.object(scan, "TOKEN", "offline"), patch.object(scan.urllib.request, "urlopen",
+                 return_value=io.BytesIO(json.dumps(body).encode())):
+                result = scan.scan("org/r", check_external=False)
+                self.assertEqual(result["verdict"], verdict)
+                self.assertEqual(any("GraphQL" in n for n in result["no_data"]), bool(errors))
+
+        # A nested error must affect only its OID in a mixed batch.
+        yes, no, missing = ("1" * 40, "2" * 40, "3" * 40)
+        body = {"data": {"repository": {
+            "c0": {"oid": yes, "signature": {"isValid": True, "wasSignedByGitHub": True}},
+            "c1": {"oid": no, "signature": None},
+            "c2": {"oid": missing, "signature": None},
+        }}, "errors": [{"path": ["repository", "c2", "signature"]}]}
+        with patch.object(scan, "TOKEN", "offline"), patch.object(scan.urllib.request, "urlopen",
+                return_value=io.BytesIO(json.dumps(body).encode())):
+            self.assertEqual(scan._verify_github_signed_graphql("org/r", [yes, no, missing]), ({yes}, {no}, {missing}))
+
+    def test_fork_network_per_sha(self):
+        root = _commit("root", "2014-02-12T00:00:00Z")
+        middle = _commit("middle", "2019-10-11T00:00:00Z")
+        def repo(name, year):
+            return dict(full_name=name, default_branch="main", created_at=f"{year}-01-01T00:00:00Z")
+        source, parent = repo("source/r", 2011), repo("parent/r", 2019)
+        def read(path, headers=False, **kw):
+            if path == "/repos/child/r":
+                return dict(repo("child/r", 2020), fork=True, parent=parent, source=source)
+            if path == "/repos/parent/r":
+                return dict(parent, fork=True, parent=source, source=source)
+            if "/commits?per_page=100" in path:
+                return [middle, root], {}
+            if path.startswith("/repos/parent/r/compare/"):
+                return {"ahead_by": 0, "commits": [], "status": "identical"}
+            if path.startswith("/repos/source/r/compare/"):
+                return {"ahead_by": len(unique), "commits": unique, "status": "ahead"}
+            return ([], {}) if headers else []
+        for unique, unsupported in (([middle], False), ([middle, root], True)):
+            with self.subTest(unsupported=unsupported), patch.object(scan, "api", read):
+                self.assertEqual(scan.scan("child/r", check_external=False)["verdict"] == "UNSUPPORTED", unsupported)
+
+        # Over 250 unique commits, absence in the compare list is insufficient. Ask about each SHA.
+        def truncated(path, headers=False, **kw):
+            if path == "/repos/source/r/compare/root...main":
+                return {"status": root_status}
+            if path == "/repos/source/r/compare/middle...main":
+                return {"status": "diverged"}
+            if path.startswith("/repos/source/r/compare/"):
+                return {"ahead_by": 251, "commits": [], "status": "diverged"}
+            return read(path, headers, **kw)
+        for root_status, unsupported in (("ahead", False), ("diverged", True)):
+            with self.subTest(root_status=root_status), patch.object(scan, "api", truncated):
+                self.assertEqual(scan.scan("child/r", check_external=False)["verdict"] == "UNSUPPORTED", unsupported)
+
+    def test_recorded_descendant_bounds(self):
+        original = _commit("original", "2020-02-01T00:00:00Z")
+        child = _commit("child", "2020-02-12T00:00:00Z", "docs")
+        child["parents"] = [{"sha": "original"}]
+        latest = _commit("latest", "2020-08-15T00:00:00Z", "other")
+        latest["parents"] = [{"sha": "child"}]
+        old = _commit("old", "2020-07-01T00:00:00Z")
+        ev = dict(before="old", ref="refs/heads/main", activity_type="force_push", timestamp="2020-08-14T00:00:00Z")
+        for child_recorded in (False, True):
+            seen = {"latest": scan.iso_ts("2020-08-16"), "old": scan.iso_ts("2020-07-02")}
+            if child_recorded:
+                seen["child"] = scan.iso_ts("2020-02-13")
+            with self.subTest(child_recorded=child_recorded), patch.object(scan, "api", return_value=[old]):
+                proofs, _ = scan.scan_dangling_pool("org/r", [ev], [latest, child, original], set(), earliest_seen=seen)
+                self.assertEqual(any(p.startswith("B3 ") for p in proofs), not child_recorded)
+
+        # An explicitly re-delivered SHA, known earlier through its child, supplies no first-arrival lower bound.
+        self.assertEqual(scan._rewrite_direction("old", "original", {"original": 8}, old_tip_sha="tip",
+                                                existed_by={"original": 2, "tip": 5},
+                                                is_direct_transition=True, same_ref_ev_ts=8), "unknown")
+
+    def test_first_full_swh_visit(self):
+        def visit(i, eligible):
+            return {"visit": i, "date": f"2020-{(i-1)//28+1:02d}-{(i-1)%28+1:02d}T00:00:00Z",
+                    "status": "full" if eligible else "partial", "snapshot": "snapshot" if eligible else None}
+        for full in (True, False):
+            rows = [visit(i, full and i >= 11) for i in range(40, 0, -1)]
+            if not full:
+                rows[0].update(status="full", snapshot=None)
+                rows[1].update(status="partial", snapshot="partial-snapshot")
+            def fetch(url, **kw):
+                q = scan.urllib.parse.parse_qs(url.split("?")[1])
+                before = int(q.get("last_visit", [41])[0])
+                return [v for v in rows if v["visit"] < before][:int(q["per_page"][0])]
+            with self.subTest(full=full), patch.object(scan, "_http_json", fetch):
+                self.assertEqual(scan.check_swh_anchor("org/r"), scan.iso_ts("2020-01-11") if full else None)
+
+
+class Round8Tests(unittest.TestCase):
+    created = "2010-03-18T00:00:00Z"
+    rename = "2024-01-31T00:25:07Z"
+    tip = "adca0f181bf7c9fe0b9cd33c67c85fbda51b0d0d"
+    merged = "d98da29f3a08008c730c1a50f055d3429cbffdd7"
+
+    def scan_fixture(self, commits, events=(), prs=(), releases=(), tags=None, visits=(), archive=None,
+                     created=None, external=False, issues=(), fetch_graph=False):
+        by_sha = {c["sha"]: c for c in commits}
+        def ancestors(head):
+            seen, todo = set(), [head]
+            while todo:
+                sha = todo.pop()
+                if sha in by_sha and sha not in seen:
+                    seen.add(sha)
+                    todo.extend(p["sha"] for p in by_sha[sha]["parents"])
+            return seen
+
+        def api(path, headers=False, **kw):
+            route = path.partition("/repos/x/r")[2]
+            result = []
+            if not route:
+                result = dict(created_at=created or self.created, default_branch="main", fork=False, private=False)
+            elif route.startswith("/commits?per_page"):
+                result = commits
+            elif route.startswith("/commits?sha="):
+                head = route.split("=")[1].split("&")[0]
+                result = [c for c in commits if c["sha"] in ancestors(head)]
+            elif route.startswith("/activity?"):
+                query = scan.urllib.parse.parse_qs(route.split("?")[1])
+                kind = query.get("activity_type", [None])[0]
+                result = [e for e in events if e["activity_type"] == kind] if kind else list(events[:1])
+            elif route.startswith("/compare/"):
+                base, head = route.rsplit("/",1)[1].split("...")
+                newer, older = ancestors(head), ancestors(base)
+                result = {"status": "ahead" if base in newer else "diverged",
+                          "commits": [c for c in reversed(commits) if c["sha"] in newer - older],
+                          "total_commits": len(newer - older)}
+            elif route.startswith("/pulls?"):
+                result = list(prs)
+            elif route.startswith("/releases?"):
+                result = list(releases)
+            elif route.startswith("/issues?"):
+                result = list(issues)
+            elif route.startswith("/commits/"):
+                result = by_sha.get((tags or {}).get(scan.urllib.parse.unquote(route).split("/")[-1]))
+            return (result, {}) if headers else result
+        def swh(url, **kw):
+            if "/visits/" in url:
+                return list(visits)
+            if "/snapshot/" in url:
+                return archive
+        with patch.object(scan, "api", api), patch.object(scan, "_http_json", swh), patch.object(
+                scan, "_default_api", api if fetch_graph else scan._default_api):
+            return scan.scan("x/r", check_external=external)
+
+    def commit(self, sha, date, *parents):
+        c = _commit(sha, date)
+        c["parents"] = [{"sha": p} for p in parents]
+        return c
+
+    def creation(self, sha, when, branch="main"):
+        return dict(id=1, activity_type="branch_creation", ref="refs/heads/"+branch,
+                    before="0"*40, after=sha, timestamp=when)
+
+    def test_padding_independent(self):
+        from claude_probe.arrival_padding_check import run
+        for count in (0, 5):
+            with self.subTest(count=count):
+                self.assertEqual(run(count, "2016-01-01T00:00:00Z")[0], "UNSUPPORTED")
+
+    def test_ordinary_pushes(self):
+        commits, events = [], []
+        for i in range(65):
+            date = (dt.date(2020, 1, 1) + dt.timedelta(days=i)).isoformat() + "T10:00:00Z"
+            c = self.commit(f"{i+1:040x}", date, *([commits[0]["sha"]] if commits else []))
+            event = self.creation(c["sha"], date)
+            if commits:
+                event.update(activity_type="push", before=commits[0]["sha"])
+            commits.insert(0, c)
+            events.append(event)
+        r = self.scan_fixture(commits, events[:31])
+        self.assertEqual(r["verdict"], "CORROBORATED")
+        self.assertFalse(any(n.startswith("B7") for n in r["notes"]))
+
+    def test_stale_commit_outside_rest_pages(self):
+        # The first page of pushes and the sampled tip both omit the middle of this range.
+        count = 620
+        ids = [f"{n+1:040x}" for n in range(count)]
+        recent = "2020-01-01T00:00:00Z"
+        recent_ts = scan.ts(recent)
+        for stale in (True, False):
+            graph = {sha: (scan.iso_ts("2018-01-01") if stale and i == 307 else recent_ts,
+                           ids[i - 1:i] if i else []) for i, sha in enumerate(ids)}
+            commits = [self.commit(ids[i], recent, *graph[ids[i]][1]) for i in reversed(range(count - 100, count))]
+            events = [dict(self.creation(ids[i], recent), activity_type="push", before=ids[i - 1])
+                      for i in range(1, 31)]
+            with self.subTest(stale=stale), patch.object(scan, "_arrival_graph", return_value=graph,
+                                                         create=True) as fetch:
+                r = self.scan_fixture(commits, events, fetch_graph=True)
+                self.assertEqual(r["verdict"], "UNSUPPORTED" if stale else "CONSISTENT, NOT CONFIRMED")
+                self.assertEqual(fetch.call_count, 1)
+
+    def test_long_lived_feature(self):
+        root = self.commit("1" * 40, "2019-01-01T00:00:00Z")
+        feat = self.commit("2" * 40, "2019-05-01T00:00:00Z", root["sha"])
+        main = self.commit("3" * 40, "2021-01-01T00:00:00Z", root["sha"])
+        merge = self.commit("4" * 40, "2021-01-02T00:00:00Z", main["sha"], feat["sha"])
+        e = dict(id=2, activity_type="push", ref="refs/heads/main", before=main["sha"], after=merge["sha"],
+                 timestamp="2021-01-02T00:01:00Z")
+        # The branch was developed locally. No earlier GitHub push is assumed for its tip.
+        r = self.scan_fixture([merge, main, feat, root], [e])
+        self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any(n.startswith("B7") for n in r["notes"]))
+
+    def test_rename_direct_push_after_last_anchor(self):
+        # Supervisor review (Claude): only history under an earlier merged PR or release counts as re-delivered.
+        # A tip pushed straight to master after the last anchor has no earlier server record visible to the
+        # scanner, so the rename still reads as its arrival. Known precision cost (PROOF_RULES open item):
+        # reading the old branch's own logged pushes would recover it. Exempting the whole creation instead
+        # let a forger hide a backdated side branch (claude_probe/side_branch_and_rename_check.py).
+        old = self.commit(self.merged, "2016-04-08T06:15:54Z")
+        tip = self.commit(self.tip, "2023-10-25T23:15:11Z", self.merged)
+        pr = dict(number=34, created_at="2016-03-30T18:43:49Z", merged_at="2016-04-08T06:15:54Z",
+                  merge_commit_sha=self.merged)
+        events = [dict(self.creation(self.tip, self.rename), id=16869783960)]
+        r = self.scan_fixture([tip, old], events, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r["verdict"], "UNSUPPORTED")
+        self.assertTrue(any(n.startswith("B7") and self.tip[:10] in n for n in r["notes"]), r["notes"])
+
+    def test_rename_and_issue_only(self):
+        # kazu-yamamoto/dns, /activity id 16869783960 and PR #34, with intermediate commits elided.
+        # Supervisor review: the created tip is the PR merge itself, so the whole rename is re-delivered history.
+        # (A direct push after the last anchor is covered by test_rename_direct_push_after_last_anchor.)
+        old = self.commit("d" * 40, "2016-04-01T06:15:54Z")
+        tip = self.commit(self.tip, "2016-04-08T06:15:54Z", "d" * 40)
+        merged = self.tip  # the created tip is the PR merge commit
+        pr = dict(number=34, created_at="2016-03-30T18:43:49Z", merged_at="2016-04-08T06:15:54Z",
+                  merge_commit_sha=merged)
+        # Only an immutable release binds its publication time to its tag target (claude_probe/moved_tag_check.py).
+        release = dict(published_at="2017-01-01T00:00:00Z", tag_name="v1", draft=False, immutable=True)
+        for label, prs, rels, expected in [
+            ("merged", [pr], [], False), ("release", [], [release], False),
+            ("mutable release", [], [dict(release, immutable=False)], True),
+            ("issue only", [], [], True), ("unrelated", [dict(pr, merge_commit_sha="e" * 40)], [], True),
+            ("exactly one day", [dict(pr, merged_at="2024-01-30T00:25:07Z")], [], True),
+            ("unmerged", [dict(pr, merged_at=None)], [], True),
+            ("draft release", [], [dict(release, draft=True)], True),
+        ]:
+            with self.subTest(label=label):
+                events = [dict(self.creation(self.tip, self.rename), id=16869783960)]
+                if label == "merged":
+                    events.append(dict(id=16869788608, activity_type="branch_deletion", ref="refs/heads/master",
+                                       before=self.tip, after="0" * 40, timestamp="2024-01-31T00:25:35Z"))
+                r = self.scan_fixture([tip, old], events, prs, rels,
+                                      tags={"v1": merged}, issues=[{"created_at": pr["created_at"]}])
+                self.assertEqual(r["verdict"], "UNSUPPORTED" if expected else "CONSISTENT, NOT CONFIRMED")
+
+    def test_interrupted_activity_cursor_is_truncated(self):
+        # Codex round 9 finding 2 (MionKit/mion replay): a failed later page must not read as complete coverage.
+        first = ([{"id": i} for i in range(100)], {"Link": '<https://api.github.com/p2>; rel="next"'})
+        with patch.object(scan, "api", lambda path, headers=False, token=None: first if path == "/p1" else (None, {})):
+            items, truncated = scan._paginate_activity("/p1")
+        self.assertEqual((len(items), truncated), (100, True))
+        with patch.object(scan, "api", lambda path, headers=False, token=None: ([{"id": 1}], {"Link": ""})):
+            self.assertEqual(scan._paginate_activity("/p1")[1], False)
+
+    def test_archive_identity(self):
+        old = self.commit("3" * 40, "2015-01-01T00:00:00Z")
+        snapshot = "a" * 40
+        v = dict(visit=1, date="2015-01-02T10:00:00Z", status="full", snapshot=snapshot, type="git")
+        for label, target, matched in [("import", old["sha"], True), ("name reused", "4" * 40, False)]:
+            with self.subTest(label=label):
+                snap = dict(id=snapshot, branches={"HEAD":{"target_type":"alias","target":"refs/heads/main"},
+                    "refs/heads/main":{"target_type":"revision","target":target}})
+                r = self.scan_fixture([old], created="2018-01-01T00:00:00Z", visits=[v], archive=snap, external=True)
+                self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED" if matched else "UNSUPPORTED")
+                if matched:
+                    self.assertIn("revision", r["first_sighting"])
+
+
+class LiveRegressionTests(unittest.TestCase):
+    """Live GitHub API verification against known-positive specimen, bypass lab repos, and controls."""
+
+    def test_known_positive_audiokyc(self):
+        r = scan.scan("cabibbz/audiokyc", check_external=True)
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        joined = "\n".join(r["contradictions"])
+        self.assertIn("B1 ", joined)
+        self.assertIn("C10 ", joined)
+
+    def test_bypass1_branch_swap(self):
+        r = scan.scan("cabibbz/backdate-scanner-lab-20261209", check_external=False)
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        self.assertTrue(any(c.startswith("B2 ") for c in r["contradictions"]), r["contradictions"])
+
+    def test_bypass2_7_8_author_depth_branch(self):
+        r = scan.scan("cabibbz/backdate-lab-b2-author-only", check_external=False)
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        joined = "\n".join(r["contradictions"])
+        self.assertIn("B1-AUTH ", joined)
+        self.assertIn("B1 ", joined)
+        self.assertIn("C1 [old_branch]", joined)
+
+    def test_bypass3_perturb_orphan_blob(self):
+        r = scan.scan("cabibbz/backdate-lab-b3-perturb", check_external=False)
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        self.assertTrue(any("B1-BLOB " in c for c in r["contradictions"]), r["contradictions"])
+
+    def test_bypass4_force_push_flood(self):
+        r = scan.scan("cabibbz/backdate-lab-b4-flood", check_external=False)
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        self.assertEqual(len(r["contradictions"]), 1, r["contradictions"])
+        self.assertIn("B1 main ", r["contradictions"][0])
+
+    def test_bypass5_no_false_corroborated(self):
+        r = scan.scan("cabibbz/backdate-lab-b5-anchor-and-tags", check_external=False)
+        self.assertNotEqual(r["verdict"], "CORROBORATED")
+        self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED")
+
+    def test_bypass6_middle_blindspot_fixed(self):
+        r = scan.scan("cabibbz/backdate-lab-b6-middle-blindspot", check_external=False)
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        self.assertEqual(r["commits_sampled"], 211)
+        joined = "\n".join(r["contradictions"])
+        self.assertIn("C1 ", joined)
+        self.assertIn("C6 ", joined)
+
+    def test_controls_zero_false_positives(self):
+        # Known tricky real repos that previously triggered false positives during tuning
+        for repo in (
+            "Infinity-X-Devices/device_google_caimito",
+            "hashicorp/terraform",
+            "astral-sh/uv",
+            "Aule86/cpp01",
+            "mhf-ir/mhf-ir",
+        ):
+            r = scan.scan(repo, check_external=False)
+            self.assertNotEqual(r["verdict"], "CONTRADICTED", f"False positive on {repo}: {r['contradictions']}")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--unit-only", action="store_true")
+    args, rest = ap.parse_known_args()
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(UnitTests))
+    suite.addTests(loader.loadTestsFromTestCase(CodexRound5Tests))
+    suite.addTests(loader.loadTestsFromTestCase(Round8Tests))
+    suite.addTests(loader.loadTestsFromTestCase(ForkLogicTests))
+    suite.addTests(loader.loadTestsFromTestCase(Phase2HardeningTests))
+    if not args.unit_only:
+        suite.addTests(loader.loadTestsFromTestCase(LiveRegressionTests))
+    runner = unittest.TextTestRunner(verbosity=2)
+    res = runner.run(suite)
+    sys.exit(0 if res.wasSuccessful() else 1)

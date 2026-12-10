@@ -1,0 +1,58 @@
+# Backdated-repo scanner
+
+Git commit dates are written by whoever makes the commit, so any date can be faked. This scanner checks a GitHub repo's commit dates against clocks the committer does not control: GitHub's own server logs (`/activity` pushes, force-pushes, branch creation), GitHub-made signatures, pull request and release records, package registries (PyPI, npm, crates.io, Go proxy), Software Heritage archive visits, and dates that are fixed by the content itself (file formats, syntax, dependency versions, citations).
+
+## Verdicts
+
+- **`CONTRADICTED`**: an outside record proves at least one commit's claimed date false. Every rule that can produce this verdict is listed in `PROOF_RULES.md`, with the clock it trusts and the honest look-alikes it must not fire on.
+- **`UNSUPPORTED`**: commits claim dates older than any outside record. **This is not an accusation.** Imported projects and copied history look exactly the same.
+- **`CONSISTENT, NOT CONFIRMED`**: nothing contradicts the dates, and nothing confirms them either.
+- **`CORROBORATED`**: outside records confirm the claimed dates.
+
+## Status (2026-12-10)
+
+- `scan.py` sha256 prefix `564ede070a61`.
+- `test_scan.py`: 62 tests (54 offline, 8 live). All 62 pass.
+  - The offline suite (`python test_scan.py --unit-only`) also runs every script in `claude_probe/` and requires each one to exit 0.
+  - The 8 live tests scan the author's specimen and lab repos, which are private, so the live tests pass only with the author's token.
+- Known open items are ranked under "Still open" in `PROOF_RULES.md`. The two main ones are listed below.
+  - When a repo renames its default branch and the tip was pushed directly after the last pull request or immutable release, the scanner leaves the repo `UNSUPPORTED` when it could confirm it.
+  - A forger who makes the treeless `git fetch` fail pushes the arrival check onto its REST fallback, which skips truncated ranges.
+
+## Layout
+
+- `scan.py`: the scanner. Fork provenance (ancestry, not the fork date), oldest-first cursor-paginated `/activity`, a full default-branch arrival check over the commit graph (one treeless `git fetch`, with a REST fallback), dangling-commit and rewrite pairing, GraphQL-verified `web-flow` signatures, content epochs (`C1` to `C19`), signing-key upload audit, PR survival, and Software Heritage sightings bound to the current repo.
+- `test_scan.py`: offline unit and replay tests plus live regression tests.
+- `PROOF_RULES.md`: ledger of every rule that can produce `CONTRADICTED`, the recurring bug patterns behind past false accusations and evasions, and the ranked open items.
+- `BYPASS_ANALYSIS.md`: adversarial bypasses (`N1` to `N18`), how each was tested, and its current status.
+- `DETECTION_LIMITS.md`: chronology of the outside clocks and what can and cannot be proven for each era.
+- `CODEX_REVIEW.md`: nine rounds of independent review by a Codex agent, with supervisor notes. Its evidence links into `codex_probe/` and the `C:/Users/...` paths point to raw data that is kept local and not published (API dumps about third-party repos and about 1.2 GB of git mirrors).
+- `FORK_PROVENANCE.md`: the fork false-positive class and its fix.
+- `claude_probe/`: runnable attack and false-accusation reproductions. Each exits 0 when the scanner handles its case.
+- `controls/`: false-positive experiments on random public repos, with raw results (900 force-pushes on 15 large repos; 261 force-pushes across 2,097 random repos; weak-signal base rates on 297 random repos).
+- `fixture_snapshot.json`: read-only snapshot of the six lab fixture repos (metadata, `/activity`, commit headers).
+- `run_bypass_lab.py`, `run_novel_lab*.py` and the `*_results.json` files: adversarial lab harnesses and their baseline results.
+- `schemas/`: GitHub GraphQL and REST descriptions used to list every record that pairs a commit hash with a server time.
+- `specimen/`: the scripts used to re-date the known-positive specimen.
+
+## Running
+
+The scanner makes read-only GitHub API calls, plus optional registry and Software Heritage lookups. The arrival check needs `git` on `PATH`.
+
+```
+GH_TOKEN=$(gh auth token) python scan.py owner/repo [owner/repo ...]
+GH_TOKEN=$(gh auth token) python scan.py --json --no-external owner/repo
+GH_TOKEN=$(gh auth token) python scan.py --clone owner/repo
+python test_scan.py --unit-only
+GH_TOKEN=$(gh auth token) python test_scan.py
+```
+
+A full live suite costs about 770 API requests, out of GitHub's 5,000 per hour per account.
+
+## Limits
+
+- A clean-room forgery cannot be proven `CONTRADICTED` and stays `UNSUPPORTED`. That means era-accurate code with no modern dependencies, pushed once to a brand-new repo. It is indistinguishable from a genuine offline import.
+- GitHub `/activity` only exists from 2023-03-07 onward and does not log tag pushes.
+- Fork provenance stops at the immediate parent. The compare call caps at 250 commits, so a fork with more than 250 commits of its own is reported as not checked rather than trusted.
+- Without `--clone`, content checks see a sample of commits on the default branch and up to 10 extra branches.
+- The false-accusation rate is bounded, not established: 0 of 20 random repos (0 to 16.1% at 95% confidence).

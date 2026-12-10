@@ -1,0 +1,122 @@
+# Proof rules ledger
+
+Every rule in `scan.py` that can produce `CONTRADICTED`: what it detects, which clock it trusts, what it can
+actually disprove, and which honest workflows produce the same evidence. Written 2026-12-09 against
+`scan.py` sha256 prefix `9049b56c5cf1` (34/34 offline, 42/42 live), by the Claude supervision pass while the
+Hermes session was out of OpenRouter credits. Classification was read from the code, not from the docs.
+Updated for `859834fa4c8e` (B1/B3 blob pairing, below).
+
+**Measured false-accusation rate** (Codex round 4, `CODEX_REVIEW.md`, snapshot `c3228eed2507`): **0 of 20**
+random public non-forks (95% interval 0 to 16.1%), **1 of 15** content-rich repos (a mixed case, now fixed),
+**0 of 10** structural cases (forks, mirrors, force-pushes, monorepos). All five `UNSUPPORTED` verdicts in the
+sweep were independently confirmed as honest imports. Twenty random repos bound the rate; they do not establish
+that it is low.
+
+## What a proof can disprove
+
+The scanner's single word "contradicted" covers three different claims, and the rules disprove different ones:
+
+| | Claim | Rules that can disprove it |
+|---|---|---|
+| **A** | The *work* existed at the claimed date | Content rules: C8, C10, C12, C13, C14, C15, C19 |
+| **B** | This *commit object* existed at the claimed date | Object rules: C1, C6, C7, C17, C18 (rule 1) |
+| **C** | The history was *published* on GitHub as claimed | Rewrite rules: B1, B1-AUTH, B2, B3, B3-AUTH, B1/B3-NORM, B1-BLOB |
+
+Only **A** is evidence of backdating in the everyday sense. An honest metadata rewrite that keeps the
+original dates disproves **B** while **A** stays true: replacing author emails for privacy
+(`git filter-repo --mailmap`, as GitHub's own email-privacy guidance suggests), signing old commits
+retroactively, or migrating history from another VCS. For object rules the verdict "dates contradicted by
+outside records" is literally correct; describing it as forgery is not. Reports should say which claim fell.
+
+## The ledger
+
+Clock: **S** GitHub server, **T** third party (registry, archive, release record), **M** commit metadata,
+**W** controlled by the signer, author or workflow.
+
+| Rule | Detects | Clock | Disproves | Honest look-alikes | Status |
+|---|---|---|---|---|---|
+| C1 | ID-based noreply address on an identity dated before 2017-07-18 (author and committer checked separately) | S (address scheme start) vs M | B | Privacy email rewrite with dates kept | Proof. Should be worded as "metadata written after 2017-07-18" |
+| C6 | `github-actions[bot]` / `dependabot[bot]` before the account existed | S | B, usually A | Identity rewrite only | Proof |
+| C7 | SSH signature with committer date before 2021-11-15 (Git 2.34) | T vs M (committer) | B | Re-signing pre-2021 history with dates kept (rare) | Proof. Uses committer date since Codex round 2 |
+| C18 rule 1 | PGP signature with committer date before 2012-01-27 (Git 1.7.9) | T vs M | B | Re-signing pre-2012 history (rare) | Proof |
+| C18 rule 2 | Signature created more than 2 days after the committer date | **W** (signer's clock) | none | `git rebase --committer-date-is-author-date --gpg-sign` | **Note** (demoted 2026-12-09, `claude_probe/c18_resign_check.py`) |
+| C17 | Committer date more than a day after GitHub already held the commit, or in the future | S | B | A machine clock set wrong (forward-dating, not backdating) | Proof. 0/297 random controls; real case `nilo06/ito` |
+| C8 | Paths and formats before they existed: `.github/workflows/*.yml`, `uv.lock`, `Cargo.lock` v3/v4, `package-lock.json` v2/v3 | T | A | Date taken from an announcement rather than first availability | Proof. `uv.lock` moved to uv's first release (2024-02-15). **Other dates not yet checked against first availability** |
+| C10 | Pinned dependency version published after the claimed date | T (registry publish time) | A | Workspace or local packages; unrelated package with the same name | Proof. Workspace entries skipped for Cargo, npm, uv. Go proxy `.info.Time` is commit time, not publish time |
+| C12 | arXiv identifier minted after the claimed date (7-day tolerance) | T | A | Example IDs in tests or docs | Proof |
+| C13 | CVE year after the claimed date (60-day tolerance) | T | A | Test fixtures (now notes), placeholder IDs (excluded) | Proof outside tests |
+| C14 | Copyright year in a license file after the claimed date (60-day tolerance) | **W** (author-written text) | A | Next year's copyright written in late December (covered by the tolerance) | Proof. Author-written: sound only because honest authors do not write years that have not started |
+| C15 | Docker base-image tag before it existed (180-day tolerance) | T | A | Distro codename tags exist during the development series | Proof. Debian and Ubuntu dated from series opening since 2026-12-09 (`mdoerges/debian-bookworm-php81`) |
+| C19 | GitHub Actions major tags and runner labels before release | T | A | Predictable names written early (the workflow would fail) | Proof. `macos-15` and `setup-uv` dates checked conservative against release records |
+| B1 / B2 | After a logged force-push or branch swap, a commit with the same tree and message reappears with its committer date moved back more than a day | S (event) + content identity | C | `git rebase --committer-date-is-author-date` after an earlier rebase | Proof. **0 of 58** same-tree-same-message pairs in 1,161 real force-pushes moved a date back |
+| B1-AUTH | Same, author date moved back | S + content | C | None known (`--reset-author` moves dates later) | Proof |
+| B3 / B3-AUTH | Same, via the pool of deleted or replaced tips | S + content | C | Backports, resets to a parent, ties | Proof. Direction from GitHub arrival records only; tip arrival treated as an upper bound; ties and already-present commits excluded (2026-12-09) |
+| B1/B3-NORM, B1-BLOB | Orphan rewrite (compare 404) whose files match after whitespace normalization, or by blob, shifted more than 30 days | S + content | C | Boilerplate files (excluded); data files equal after normalization (field boundaries kept); **a date-preserving rewrite, where overlap paired two different changes** (preserved copies excluded since `859834fa4c8e`, `pbierkortte/co-repo-ci`) | Proof |
+
+Notes only, never proof: B6, B7, B8, B9, every `-DIR` variant, C11 (Python syntax), C16 (key upload),
+C18 rule 2, and C13 in test files.
+
+## The five patterns behind today's false accusations and evasions
+
+Every bug found on 2026-12-09 fits one of these. Check new rules against all five before they ship.
+
+1. **A timestamp the forger, signer or workflow controls, used as proof or as an exemption.** C7 author date
+   (fixed, Codex round 2); B3 exemption from the deleted commit's own date (fixed, C17 added); C18 rule 2
+   (note); C16 (note); fork rule using `min(author, committer)` (fixed, Codex round 3 #8).
+2. **Newest-N truncation on a list the forger can pad.** Force-pushes `[:25]` and arrivals (now read
+   oldest-first); GraphQL signer check of the newest 25 (fixed, oldest-first batches); and, found with this
+   ledger, `pair_rewrite` `new[:15]` and `new[:20]` and the dangling pool `live_commits[:20]`: 15 fresh
+   commits on top of a whitespace-perturbed forgery took it from `CONTRADICTED` to `UNSUPPORTED` (fixed,
+   `claude_probe/n6_padding_check.py`). Rule for new code: **filter to the suspicious commits first, then take
+   the oldest.**
+3. **A release or announcement date used as the earliest moment something existed.** C11 (now PEP-draft dates
+   and note-only), `uv.lock` (fixed), Docker distro tags (fixed). C19 checked.
+4. **A sample that cannot contain the thing being measured.** Forks excluded from every control sample
+   (`FORK_PROVENANCE.md`); arrival logic and test stubs that only ever used branch-tip commits (fixed, tests
+   added); a five-repo false-positive sweep standing in for a precision measurement.
+5. **Treating similarity as identity.** File overlap between two commits was read as "the same commit,
+   redated", but consecutive commits of any project share most of their files. The blob path paired an old tip
+   with a *different*, earlier change and reported the gap between two PRs as a 56-day backdate (Codex round 4,
+   the only false accusation in the sweep). Before computing a shift, establish that the two commits are the same
+   change; a commit whose message and author date match an old one is its preserved copy.
+
+## Still open, ranked
+
+1. **The false-accusation rate is only bounded, not established**: 0 of 20 random repos (0 to 16.1% at 95%).
+   A larger random sample, and one of repos with long histories and frequent force-pushes, would tighten it.
+2. ~~C8 format dates~~ **Done in Codex round 6** (`76d63ea22bed`): 8 of 11 floors were too late (they accused
+   GitHub's own July 2019 workflow and Poetry's own 2.0 lockfiles). Floors now use earliest verified
+   availability including pre-releases, and a format is proof only when the claim precedes it by more than
+   365 days; closer is a note. See `CODEX_REVIEW.md` round 5 for the date table and sources.
+3. **Fixed caps on attacker-controlled file lists** (manifests `[:6]`, `[:4]`, `MAX_PY_FILES`,
+   `MAX_TEXT_SCAN_FILES`) in tree order: decoy files that sort first (`aaa/package-lock.json`) could crowd out
+   the real one. Pattern 2, untested.
+4. ~~Existed-by bounds from a recorded descendant~~ and ~~per-SHA fork provenance~~: done in round 6.
+5. Codex round 3 #12: C16 should compare the committer date against the matching signer's key.
+6. Object rules (C1, C7, C17, C18 rule 1) should report "commit object created after its claimed date"
+   rather than implying the work was backdated.
+7. **Preserved-copy exemption on the blob/normalized paths (unverified lead):** a perturbed twin that borrows
+   an earlier commit's message and both dates could still be exempted there. The exact-twin variant was real
+   and is fixed (`claude_probe/borrowed_dates_check.py`, `75e1c3988c8c`). Fix idea: require the preserved copy
+   to be content-closer to its aligned old commit than to the old tip.
+
+8. ~~N17 arrival-check padding~~ **fixed in round 8** (`b22bbb232191`; was: five fresh pushes
+   on a dormant repo keep a backdated import out of B7's five-arrival window: `UNSUPPORTED` becomes
+   `CONSISTENT, NOT CONFIRMED`). B7 reads the full graph with one git fetch; `claude_probe/arrival_padding_check.py`.
+10. **Branch renames read as stale arrivals (measured 2026-12-09):** B7 treats a default-branch rename after
+   2023-03-07 as years-old commits arriving. 28 of 56 old active repos now on `main` have such a logged
+   creation; 3 of 3 scanned were `UNSUPPORTED` for it. Data: `codex_probe/round8/rename_probe.json`. Fix in
+   round 8: history under a merged PR or release from before the creation counts as re-delivered; an issue
+   alone does not. **Still open:** a tip pushed straight to `master` after the last anchor reads as stale
+   (2 of the first 6 replayed renames). Next: read the old branch's own logged pushes.
+12. ~~Mutable release tags as anchors (N18)~~ **fixed** (`564ede070a61`): only immutable releases anchor a
+   re-delivery. Cost: renames anchored only by mutable releases fall back to PR anchors or `UNSUPPORTED`.
+11. **B7 falls back to REST when the git fetch fails** (120 s timeout): truncated ranges are skipped with a
+   `no_data` entry, so a forger can inflate history to force the fallback. Consider capping the verdict.
+9. ~~Archive sightings bound to the wrong repo~~ **fixed in round 8** (Codex round 7 finding): a Software Heritage visit of an earlier repo
+   at the same URL counts as today's first sighting (72 to 1,186 days early in four public repos). Bind
+   sightings to the numeric repo ID or to a matched revision.
+
+**Pattern 6 (round 6 review): an exemption keyed on metadata alone.** Message and dates are written by the
+author, so "this new commit matches some old commit's metadata" says nothing about which old commit its content
+came from. Exemptions must be tied to the specific pair being compared (same commit, or content shown to match).

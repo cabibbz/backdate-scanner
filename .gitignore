@@ -1,0 +1,8 @@
+# Local-only: raw measurement data about third-party repos (API dumps, git mirrors, sqlite caches, 1.2 GB)
+codex_probe/
+# Local-only: reflogs of the private specimen repo
+specimen/reflog-backup/
+__pycache__/
+*.pyc
+*.sqlite
+.claude/
