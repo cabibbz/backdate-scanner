@@ -1216,6 +1216,33 @@ class Round8Tests(unittest.TestCase):
         with patch.object(scan, "api", lambda path, headers=False, token=None: ([{"id": 1}], {"Link": ""})):
             self.assertEqual(scan._paginate_activity("/p1")[1], False)
 
+    def test_honest_signed_repo_with_long_lived_feature_or_cherrypick_caps_corroborated(self):
+        # Pinned trade-off (E1/E4 fix): an honest long-lived feature branch or old cherry-pick
+        # landed on a web-flow-signed repo drops from CORROBORATED to CONSISTENT, NOT CONFIRMED
+        # (never UNSUPPORTED or CONTRADICTED), because a dormant-repo forger produces the same
+        # graph/author-date shape (claude_probe/e1_author_committer_split_check.py,
+        # claude_probe/e4_dormant_side_branch_check.py).
+        root = self.commit("1" * 40, "2019-01-01T00:00:00Z")
+        root["commit"]["committer"]["name"] = "GitHub"
+        root["commit"]["verification"] = {"verified": True, "reason": "valid"}
+        feat = self.commit("2" * 40, "2019-05-01T00:00:00Z", root["sha"])
+        main = self.commit("3" * 40, "2021-01-01T00:00:00Z", root["sha"])
+        merge = self.commit("4" * 40, "2021-01-02T00:00:00Z", main["sha"], feat["sha"])
+        e = dict(id=2, activity_type="push", ref="refs/heads/main", before=main["sha"], after=merge["sha"],
+                 timestamp="2021-01-02T00:01:00Z")
+        r_feat = self.scan_fixture([merge, main, feat, root], [e], created="2019-01-01T00:00:00Z")
+        self.assertEqual(r_feat["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertTrue(any("corroboration withheld" in n and feat["sha"][:10] in n for n in r_feat["notes"]), r_feat["notes"])
+
+        # Same trade-off for an honest cherry-pick (old author date, fresh committer date) on a signed repo.
+        cp = self.commit("5" * 40, "2021-01-02T00:00:00Z", main["sha"])
+        cp["commit"]["author"]["date"] = "2019-05-01T00:00:00Z"
+        e_cp = dict(id=3, activity_type="push", ref="refs/heads/main", before=main["sha"], after=cp["sha"],
+                    timestamp="2021-01-02T00:01:00Z")
+        r_cp = self.scan_fixture([cp, main, root], [e_cp], created="2019-01-01T00:00:00Z")
+        self.assertEqual(r_cp["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertTrue(any("corroboration withheld" in n and cp["sha"][:10] in n for n in r_cp["notes"]), r_cp["notes"])
+
     def test_archive_identity(self):
         old = self.commit("3" * 40, "2015-01-01T00:00:00Z")
         snapshot = "a" * 40

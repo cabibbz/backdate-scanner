@@ -1844,12 +1844,17 @@ def _arrival_graph(name, tips):
             # stdin avoids OS command-line limits on long lists of observed tips.
             run(["fetch", "--quiet", "--no-tags", "--filter=tree:0", "--stdin",
                  f"https://github.com/{name}.git"], input="\n".join(sorted(tips)).encode())
-            data = run(["rev-list", "--parents", "--timestamp", "--stdin"],
+            data = run(["rev-list", "--parents", "--format=%ct %at %H %P", "--stdin"],
                        input="\n".join(sorted(tips)).encode()).stdout
         graph = {}
         for row in data.decode("ascii").splitlines():
-            date, sha, *parents = row.split()
-            graph[sha] = (int(date), parents)
+            if row.startswith("commit "):
+                continue
+            parts = row.split()
+            if len(parts) < 3:
+                continue
+            cdate, adate, sha, *parents = parts
+            graph[sha] = (int(cdate), parents, int(adate))
         return graph
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
@@ -1900,15 +1905,26 @@ def _first_parent_or_new_root(graph, tip, added):
 
 def _stale_default_arrival(name, branch, head, commits, creations, pushes, observed, inherited,
                            prs, releases, notes, no_data):
-    """Find a stale delivery using pinned Git history and times observed on the default ref."""
+    """Find a stale delivery using pinned Git history and times observed on the default ref.
+    Returns (stale_note_or_None, cap_note_or_None).
+    - stale_note: committer-date staleness (>30d) -> drives UNSUPPORTED.
+    - cap_note: author-date staleness (>30d) or side-branch exemption excused a commit ->
+      never accuses or marks UNSUPPORTED, only caps CORROBORATED at CONSISTENT, NOT CONFIRMED
+      (closes E1 and E4 without penalizing honest rebases/cherry-picks/long-lived feature branches)."""
     ref = "refs/heads/" + branch
     events = sorted((e for e in [*creations, *pushes] if e.get("ref") == ref and e.get("after")
                      and e.get("timestamp")), key=lambda e: (e["timestamp"], e.get("id", 0)))
     if not events:
-        return None
+        return None, None
     zero = "0" * 40
-    graph = {c["sha"]: (ts(c["commit"]["committer"]["date"]), [p["sha"] for p in c["parents"]])
-             for c in commits if "parents" in c}
+    graph = {
+        c["sha"]: (
+            ts(c["commit"]["committer"]["date"]),
+            [p["sha"] for p in c["parents"]],
+            ts(c["commit"]["author"]["date"]),
+        )
+        for c in commits if "parents" in c
+    }
     tips = {s for e in events for s in (e.get("before"), e["after"]) if s and s != zero} | {head}
     needed = set()
     for tip in tips:
@@ -1916,7 +1932,10 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
     if not needed.issubset(graph) and api is _default_api:
         fetched = _arrival_graph(name, tips)
         if fetched:
-            graph = fetched
+            graph = {
+                sha: (entry[0], entry[1], entry[2] if len(entry) > 2 else entry[0])
+                for sha, entry in fetched.items()
+            }
             needed = set(graph) | tips
     complete = needed.issubset(graph)
     if inherited:
@@ -1926,7 +1945,20 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             upstream.update(_reachable(graph, sha, upstream))
         inherited = upstream
     if complete:
-        observed = _propagate_bounds({sha: parents for sha, (_, parents) in graph.items()}, observed, {})
+        observed = _propagate_bounds({sha: entry[1] for sha, entry in graph.items()}, observed, {})
+
+    def _adate(entry):
+        return entry[2] if len(entry) > 2 else entry[0]
+
+    cap_hits = []  # list of (claim_ts, sha, note_str) for oldest-first CORROBORATED cap
+
+    def record_cap(claim_t, sha, msg):
+        cap_hits.append((claim_t, sha, msg))
+
+    def best_cap():
+        if not cap_hits:
+            return None
+        return min(cap_hits, key=lambda x: (x[0], x[1]))[2]
 
     pr_candidates, release_candidates = list(prs), list(releases)
     expanded = False
@@ -2018,30 +2050,54 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
     def stale(sha, date, when):
         return sha not in inherited and min(when, observed.get(sha, when)) - date > STALE_ARRIVAL_DAYS * DAY
 
-    def report(sha, date, when, kind, tip):
+    def report(sha, date, when, kind, tip, field="committer", tag="B7"):
         where = "" if sha == tip else f" (non-tip commit {sha[:10]} under tip {tip[:10]})"
         timing = f"after the state recorded on {day(when)}" if kind == "push interval" else f"on {day(when)}"
         lag = (min(when, observed.get(sha, when)) - date) / DAY
-        return (f"B7 {branch} {kind} {timing} delivered commit {sha[:10]}{where} claiming "
-                f"committer date {day(date)} (at least {lag:,.0f} days earlier)")
+        return (f"{tag} {branch} {kind} {timing} delivered commit {sha[:10]}{where} claiming "
+                f"{field} date {day(date)} (at least {lag:,.0f} days earlier)")
 
     def inspect(tip, when, kind, prior):
         added = _reachable(graph, tip, prior)
         candidates = {s for s in added if stale(s, graph[s][0], when)}
-        if candidates and kind == "branch_creation":
+        author_candidates = {s for s in added if stale(s, _adate(graph[s]), when)}
+        anchors_covered = set()
+        if (candidates or author_candidates) and kind == "branch_creation":
             anchors = historical_anchor(tip, when, added | prior)
             if anchors:
                 # Only history under an earlier server record was re-delivered; the rest still arrives here.
-                candidates -= covered_by(anchors, graph)
+                anchors_covered = covered_by(anchors, graph)
+                candidates -= anchors_covered
+                author_candidates -= anchors_covered
         if candidates and prior and any(len(graph[s][1]) > 1 for s in added):
             kept = _first_parent_or_new_root(graph, tip, added)
             floor = published_floor(added, prior)
             # Excuse side-branch commits rooted in published history only when they are not dated before it.
-            candidates = {s for s in candidates
-                          if s in kept or (floor.get(s) is not None and graph[s][0] < floor[s] - DAY)}
+            filtered = {s for s in candidates
+                        if s in kept or (floor.get(s) is not None and graph[s][0] < floor[s] - DAY)}
+            excused = candidates - filtered
+            if excused:
+                oldest_ex = min(excused, key=lambda s: (graph[s][0], s))
+                ex_date = graph[oldest_ex][0]
+                lag = (min(when, observed.get(oldest_ex, when)) - ex_date) / DAY
+                record_cap(
+                    ex_date, oldest_ex,
+                    f"corroboration withheld: {branch} {kind} excused side-branch commit {oldest_ex[:10]} claiming "
+                    f"committer date {day(ex_date)} ({lag:,.0f} days before delivery); long-lived feature branches look the same",
+                )
+            candidates = filtered
         if candidates:
             sha = min(candidates, key=lambda s: (graph[s][0], s))
             return report(sha, graph[sha][0], when, kind, tip)
+        if author_candidates:
+            sha = min(author_candidates, key=lambda s: (_adate(graph[s]), s))
+            ad = _adate(graph[sha])
+            record_cap(
+                ad, sha,
+                "corroboration withheld: "
+                + report(sha, ad, when, kind, tip, field="author", tag="author-lag")
+                + "; rebases and cherry-picks look the same",
+            )
         return None
 
     if complete:
@@ -2054,21 +2110,22 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                 if previous in before:
                     hit = inspect(base, last_time, "push interval", prior)
                     if hit:
-                        return hit
+                        return hit, best_cap()
                 prior = before
             # Re-creations need their own evidence, even when the old default ref has disappeared.
             if creation:
                 prior = set()
             hit = inspect(tip, when, event["activity_type"], prior)
             if hit:
-                return hit
+                return hit, best_cap()
             prior.update(_reachable(graph, tip, prior))
             previous, last_time = tip, when
         # Anything reachable now but absent at the last logged state arrived after that state.
         # Use the interval's lower bound. Never assign today's time to a historical delivery.
         if head != previous and previous in _reachable(graph, head):
-            return inspect(head, last_time, "push interval", prior)
-        return None
+            hit = inspect(head, last_time, "push interval", prior)
+            return hit, best_cap()
+        return None, best_cap()
 
     # Git unavailable, or a historical tip was collected. Preserve positive evidence from
     # REST without treating either end of a truncated response as complete coverage.
@@ -2089,7 +2146,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             anchors = historical_anchor(tip, when, {c["sha"] for c in rows})
             if anchors:
                 # The page is complete (no next link), so ancestry within it is exact.
-                local = {c["sha"]: (0, [p["sha"] for p in c.get("parents", [])]) for c in rows}
+                local = {c["sha"]: (0, [p["sha"] for p in c.get("parents", [])], 0) for c in rows}
                 covered = covered_by(anchors, local)
                 rows = [c for c in rows if c["sha"] not in covered]
                 if not rows:
@@ -2107,11 +2164,15 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             if rows and all("parents" in c for c in rows):
                 added = {c["sha"] for c in rows}
                 for c in rows:
-                    graph[c["sha"]] = (ts(c["commit"]["committer"]["date"]), [p["sha"] for p in c["parents"]])
+                    graph[c["sha"]] = (
+                        ts(c["commit"]["committer"]["date"]),
+                        [p["sha"] for p in c["parents"]],
+                        ts(c["commit"]["author"]["date"]),
+                    )
                 boundary = {p for sha in added for p in graph[sha][1] if p not in added}
                 hit = inspect(tip, when, event["activity_type"], boundary)
                 if hit:
-                    return hit
+                    return hit, best_cap()
                 continue
         if not rows and event["activity_type"] != "push interval":
             c = api(f"/repos/{name}/git/commits/{tip}")
@@ -2120,8 +2181,16 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         for c in rows:
             date = ts(c["commit"]["committer"]["date"])
             if stale(c["sha"], date, when):
-                return report(c["sha"], date, when, event["activity_type"], tip)
-    return None
+                return report(c["sha"], date, when, event["activity_type"], tip), best_cap()
+            ad = ts(c["commit"]["author"]["date"])
+            if stale(c["sha"], ad, when):
+                record_cap(
+                    ad, c["sha"],
+                    "corroboration withheld: "
+                    + report(c["sha"], ad, when, event["activity_type"], tip, field="author", tag="author-lag")
+                    + "; rebases and cherry-picks look the same",
+                )
+    return None, best_cap()
 
 
 def scan(name, check_external=True, use_clone=False):
@@ -2325,11 +2394,16 @@ def scan(name, check_external=True, use_clone=False):
 
     prs = api(f"/repos/{name}/pulls?state=all&sort=created&direction=asc&per_page=5") or []
     releases = api(f"/repos/{name}/releases?per_page=5") or []
-    stale_note = _stale_default_arrival(name, default_branch, newest[0]["sha"], sample, cres, pushes_def,
-                                       earliest_present, fork_floors, prs, releases, out["notes"], out["no_data"])
+    stale_note, b7_cap_note = _stale_default_arrival(
+        name, default_branch, newest[0]["sha"], sample, cres, pushes_def,
+        earliest_present, fork_floors, prs, releases, out["notes"], out["no_data"],
+    )
     stale_arrival_detected = bool(stale_note)
+    corroboration_capped = bool(b7_cap_note)
     if stale_note:
         out["notes"].append(stale_note)
+    elif b7_cap_note:
+        out["notes"].append(b7_cap_note)
 
     # ---- Roadmap #4: Audit user GPG/SSH signing key upload dates on verified non-GitHub commits ----
     out["notes"].extend(audit_user_signing_keys(sample))
@@ -2471,14 +2545,18 @@ def scan(name, check_external=True, use_clone=False):
             )
     # Two-sided (Codex round 3 #6): a claim more than a day AFTER GitHub's own record is not corroborated
     # by it (nilo06/ito: dated 2027-02-14, branch created 2026-03-10, shown as "within 0 days").
-    elif anchors and max(repo_gap, fork_gap) <= 1.0 and -DAY <= (anchors[0] - claimed_first) <= 30 * DAY:
+    # Also withhold CORROBORATED when B7 saw a >30d author-date lag or excused a side-branch commit (E1/E4).
+    elif (not corroboration_capped and anchors and max(repo_gap, fork_gap) <= 1.0
+          and -DAY <= (anchors[0] - claimed_first) <= 30 * DAY):
         out["verdict"] = "CORROBORATED"
         out["notes"].append(
             f"GitHub's own clock dated a commit {day(anchors[0])}, within {abs(anchors[0] - claimed_first) / DAY:.0f} days of the oldest claimed date (and repo existed from {day(created)})"
         )
     else:
         out["verdict"] = "CONSISTENT, NOT CONFIRMED"
-        if repo_gap > 1.0:
+        if corroboration_capped:
+            pass  # b7_cap_note already explains why CORROBORATED was withheld
+        elif repo_gap > 1.0:
             out["notes"].append(
                 f"oldest claimed date ({day(claimed_first)}) precedes {day(pre_repo_floor)} (earliest repo that could hold it) by {repo_gap:.0f} days; GitHub-signed commits created later cannot corroborate pre-repo dates"
             )
