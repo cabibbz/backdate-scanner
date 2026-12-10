@@ -749,10 +749,22 @@ def fetch_activity_prioritized(name, default_branch):
         known = {e["id"] for e in cres}
         cres.extend(e for e in default_creations or [] if e["id"] not in known)
     # These observations date individual transitions. B7 also walks to the pinned current tip.
+    # Include `pr_merge` and `merge_queue_merge` on the default ref (E3a: 2 extra requests per repo
+    # in the common single-page case; both shapes match `push` with before/after/ref/timestamp,
+    # e.g. fixture_snapshot.json id 53930490415).
     pushes_def, _ = _paginate_activity(
         f"/repos/{name}/activity?activity_type=push&ref={def_ref}&direction=asc&per_page=30",
         max_pages=1,
     )
+    pr_merges_def, pr_merges_trunc = _paginate_activity(
+        f"/repos/{name}/activity?activity_type=pr_merge&ref={def_ref}&direction=asc&per_page=100",
+        max_pages=2,
+    )
+    mq_merges_def, mq_merges_trunc = _paginate_activity(
+        f"/repos/{name}/activity?activity_type=merge_queue_merge&ref={def_ref}&direction=asc&per_page=100",
+        max_pages=2,
+    )
+    def_deliveries = list(pushes_def or []) + list(pr_merges_def or []) + list(mq_merges_def or [])
     first_logged = api(f"/repos/{name}/activity?direction=asc&per_page=1")
 
     if fps_all is None and fps_def is None:
@@ -794,9 +806,11 @@ def fetch_activity_prioritized(name, default_branch):
         "fps_def_count": def_count,
         "fps_def_truncated": fps_def_trunc,
         "fps_all_truncated": fps_all_trunc,
+        "pr_merges_def_truncated": pr_merges_trunc,
+        "mq_merges_def_truncated": mq_merges_trunc,
         "raw_def_befores": raw_def_befores,
     }
-    return fps, (dels or []), (cres or []), (pushes_def or []), (first_logged or []), meta
+    return fps, (dels or []), (cres or []), def_deliveries, (first_logged or []), meta
 
 
 def _tree_blobs(name, tree_sha):
