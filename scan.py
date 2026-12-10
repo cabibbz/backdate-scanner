@@ -752,13 +752,14 @@ def fetch_activity_prioritized(name, default_branch):
     # Include `pr_merge` and `merge_queue_merge` on the default ref (E3a: 2 extra requests per repo
     # in the common single-page case; both shapes match `push` with before/after/ref/timestamp,
     # e.g. fixture_snapshot.json id 53930490415).
-    pushes_def, _ = _paginate_activity(
-        f"/repos/{name}/activity?activity_type=push&ref={def_ref}&direction=asc&per_page=30",
-        max_pages=1,
+    # Read per_page=100 up to MAX_ACTIVITY_PAGES (500 pushes) and preserve truncation (E3c).
+    pushes_def, pushes_def_trunc = _paginate_activity(
+        f"/repos/{name}/activity?activity_type=push&ref={def_ref}&direction=asc&per_page=100",
+        max_pages=MAX_ACTIVITY_PAGES,
     )
     pr_merges_def, pr_merges_trunc = _paginate_activity(
         f"/repos/{name}/activity?activity_type=pr_merge&ref={def_ref}&direction=asc&per_page=100",
-        max_pages=2,
+        max_pages=MAX_ACTIVITY_PAGES,
     )
     mq_merges_def, mq_merges_trunc = _paginate_activity(
         f"/repos/{name}/activity?activity_type=merge_queue_merge&ref={def_ref}&direction=asc&per_page=100",
@@ -806,8 +807,10 @@ def fetch_activity_prioritized(name, default_branch):
         "fps_def_count": def_count,
         "fps_def_truncated": fps_def_trunc,
         "fps_all_truncated": fps_all_trunc,
+        "pushes_def_truncated": pushes_def_trunc,
         "pr_merges_def_truncated": pr_merges_trunc,
         "mq_merges_def_truncated": mq_merges_trunc,
+        "deliveries_def_truncated": bool(pushes_def_trunc or pr_merges_trunc or mq_merges_trunc),
         "raw_def_befores": raw_def_befores,
     }
     return fps, (dels or []), (cres or []), def_deliveries, (first_logged or []), meta
@@ -1918,13 +1921,13 @@ def _first_parent_or_new_root(graph, tip, added):
 
 
 def _stale_default_arrival(name, branch, head, commits, creations, pushes, observed, inherited,
-                           prs, releases, notes, no_data):
+                           prs, releases, notes, no_data, deliveries_truncated=False):
     """Find a stale delivery using pinned Git history and times observed on the default ref.
     Returns (stale_note_or_None, cap_note_or_None).
     - stale_note: committer-date staleness (>30d) -> drives UNSUPPORTED.
-    - cap_note: author-date staleness (>30d) or side-branch exemption excused a commit ->
-      never accuses or marks UNSUPPORTED, only caps CORROBORATED at CONSISTENT, NOT CONFIRMED
-      (closes E1 and E4 without penalizing honest rebases/cherry-picks/long-lived feature branches)."""
+    - cap_note: author-date staleness (>30d), side-branch exemption excused a commit, or
+      unread truncated default-ref deliveries exist -> never accuses or marks UNSUPPORTED,
+      only caps CORROBORATED at CONSISTENT, NOT CONFIRMED (closes E1, E4, E3c)."""
     ref = "refs/heads/" + branch
     events = sorted((e for e in [*creations, *pushes] if e.get("ref") == ref and e.get("after")
                      and e.get("timestamp")), key=lambda e: (e["timestamp"], e.get("id", 0)))
@@ -2138,12 +2141,37 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         # Use the interval's lower bound. Never assign today's time to a historical delivery.
         if head != previous and previous in _reachable(graph, head):
             hit = inspect(head, last_time, "push interval", prior)
-            return hit, best_cap()
+            if hit:
+                return hit, best_cap()
+            if deliveries_truncated:
+                added_unread = _reachable(graph, head, prior)
+                if added_unread:
+                    oldest_un = min(added_unread, key=lambda s: (graph[s][0], s))
+                    un_date = graph[oldest_un][0]
+                    no_data.append(
+                        f"default-branch delivery log truncated after {day(last_time)}: "
+                        f"{len(added_unread)} later commit(s) (oldest {oldest_un[:10]} claiming {day(un_date)}) "
+                        f"fell in the unread window"
+                    )
+                    record_cap(
+                        un_date, oldest_un,
+                        f"corroboration withheld: {branch} delivery log truncated after {day(last_time)} and "
+                        f"{len(added_unread)} later commit(s) (oldest {oldest_un[:10]} claiming {day(un_date)}) "
+                        f"arrived in the unread window",
+                    )
+            return None, best_cap()
         return None, best_cap()
 
     # Git unavailable, or a historical tip was collected. Preserve positive evidence from
     # REST without treating either end of a truncated response as complete coverage.
     no_data.append("B7 default-branch graph incomplete: only sampled REST deliveries could be checked")
+    if deliveries_truncated and head != events[-1]["after"]:
+        last_ev_t = ts(events[-1]["timestamp"])
+        no_data.append(f"default-branch delivery log truncated after {day(last_ev_t)}: later deliveries unread")
+        record_cap(
+            last_ev_t, head,
+            f"corroboration withheld: {branch} delivery log truncated after {day(last_ev_t)} and later deliveries are unread",
+        )
     first = events[0]
     checks = [(first, first["after"])]
     base = first.get("before") if first["activity_type"] != "branch_creation" else first["after"]
@@ -2411,6 +2439,7 @@ def scan(name, check_external=True, use_clone=False):
     stale_note, b7_cap_note = _stale_default_arrival(
         name, default_branch, newest[0]["sha"], sample, cres, pushes_def,
         earliest_present, fork_floors, prs, releases, out["notes"], out["no_data"],
+        deliveries_truncated=bool(act_meta.get("deliveries_def_truncated")),
     )
     stale_arrival_detected = bool(stale_note)
     corroboration_capped = bool(b7_cap_note)
