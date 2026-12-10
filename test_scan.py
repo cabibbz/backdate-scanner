@@ -1243,6 +1243,20 @@ class Round8Tests(unittest.TestCase):
         self.assertEqual(r_cp["verdict"], "CONSISTENT, NOT CONFIRMED")
         self.assertTrue(any("corroboration withheld" in n and cp["sha"][:10] in n for n in r_cp["notes"]), r_cp["notes"])
 
+        # Round 3 review #1 & #2: an unsigned repo (would NOT have been CORROBORATED anyway) with an
+        # excused side-branch commit must NOT emit a false "corroboration withheld" note; and a
+        # repo with both repo_gap > 1d and a cap trigger must keep the repo-gap explanation.
+        u_root = self.commit("6" * 40, "2019-01-01T00:00:00Z")
+        u_feat = self.commit("7" * 40, "2019-05-01T00:00:00Z", u_root["sha"])
+        u_main = self.commit("8" * 40, "2021-01-01T00:00:00Z", u_root["sha"])
+        u_merge = self.commit("9" * 40, "2021-01-02T00:00:00Z", u_main["sha"], u_feat["sha"])
+        e_u = dict(id=4, activity_type="push", ref="refs/heads/main", before=u_main["sha"], after=u_merge["sha"],
+                   timestamp="2021-01-02T00:01:00Z")
+        r_unsigned = self.scan_fixture([u_merge, u_main, u_feat, u_root], [e_u], created="2019-01-10T00:00:00Z")
+        self.assertEqual(r_unsigned["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any("corroboration withheld" in n for n in r_unsigned["notes"]), r_unsigned["notes"])
+        self.assertTrue(any("precedes 2019-01-10" in n for n in r_unsigned["notes"]), r_unsigned["notes"])
+
     def test_pr_merge_modes_must_not_trigger_c17(self):
         # Round 4 review #1: `pr_merge` and `merge_queue_merge` feed `earliest_seen` / `earliest_present`
         # (and therefore C17). Honest regular, squash, and rebase PR merges whose head commits are dated

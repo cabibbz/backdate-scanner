@@ -2502,8 +2502,6 @@ def scan(name, check_external=True, use_clone=False):
     corroboration_capped = bool(b7_cap_note)
     if stale_note:
         out["notes"].append(stale_note)
-    elif b7_cap_note:
-        out["notes"].append(b7_cap_note)
 
     # ---- Roadmap #4: Audit user GPG/SSH signing key upload dates on verified non-GitHub commits ----
     out["notes"].extend(audit_user_signing_keys(sample))
@@ -2635,6 +2633,13 @@ def scan(name, check_external=True, use_clone=False):
     #      claims from before the repo existed!);
     #   3. No stale arrival anomaly (>30d lag on default-branch push/creation);
     #   4. Earliest GitHub-signed commit is within 30 days of claimed_first.
+    # Two-sided (Codex round 3 #6): a claim more than a day AFTER GitHub's own record is not corroborated
+    # by it (nilo06/ito: dated 2027-02-14, branch created 2026-03-10, shown as "within 0 days").
+    # Also withhold CORROBORATED when B7 saw a >30d author-date lag, excused a side-branch commit, or
+    # hit a truncated delivery gap (E1/E4/E3c).
+    would_corroborate = bool(
+        anchors and max(repo_gap, fork_gap) <= 1.0 and -DAY <= (anchors[0] - claimed_first) <= 30 * DAY
+    )
     if out["contradictions"]:
         out["verdict"] = "CONTRADICTED"
     elif gap > 30 or fork_gap > 30 or stale_arrival_detected:
@@ -2643,24 +2648,22 @@ def scan(name, check_external=True, use_clone=False):
             out["notes"].append(
                 f"{before} of {len(all_dates)} sampled commits claim dates before any outside record, the oldest by {gap/365.25:.1f} years. Imports and copied history look the same."
             )
-    # Two-sided (Codex round 3 #6): a claim more than a day AFTER GitHub's own record is not corroborated
-    # by it (nilo06/ito: dated 2027-02-14, branch created 2026-03-10, shown as "within 0 days").
-    # Also withhold CORROBORATED when B7 saw a >30d author-date lag or excused a side-branch commit (E1/E4).
-    elif (not corroboration_capped and anchors and max(repo_gap, fork_gap) <= 1.0
-          and -DAY <= (anchors[0] - claimed_first) <= 30 * DAY):
+    elif would_corroborate and not corroboration_capped:
         out["verdict"] = "CORROBORATED"
         out["notes"].append(
             f"GitHub's own clock dated a commit {day(anchors[0])}, within {abs(anchors[0] - claimed_first) / DAY:.0f} days of the oldest claimed date (and repo existed from {day(created)})"
         )
     else:
         out["verdict"] = "CONSISTENT, NOT CONFIRMED"
-        if corroboration_capped:
-            pass  # b7_cap_note already explains why CORROBORATED was withheld
-        elif repo_gap > 1.0:
+        # Round 3 review #1 & #2: append the cap note only when it actually changed the verdict from
+        # CORROBORATED, and keep the repo-gap explanation whenever repo_gap > 1.0.
+        if would_corroborate and corroboration_capped:
+            out["notes"].append(b7_cap_note)
+        if repo_gap > 1.0:
             out["notes"].append(
                 f"oldest claimed date ({day(claimed_first)}) precedes {day(pre_repo_floor)} (earliest repo that could hold it) by {repo_gap:.0f} days; GitHub-signed commits created later cannot corroborate pre-repo dates"
             )
-        else:
+        elif not (would_corroborate and corroboration_capped):
             out["notes"].append(
                 "no date precedes the repo, but nothing on GitHub's clock confirms when the early commits arrived"
             )
