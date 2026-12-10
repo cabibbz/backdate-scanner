@@ -814,9 +814,11 @@ def fetch_activity_prioritized(name, default_branch):
             _trunc_boundary(pushes_def, pushes_def_trunc),
             _trunc_boundary(pr_merges_def, pr_merges_trunc),
             _trunc_boundary(mq_merges_def, mq_merges_trunc),
+            _trunc_boundary(raw_def_fps, fps_def_trunc),
         )
         if b is not None
     ]
+    def_deliveries = def_deliveries + list(raw_def_fps)
     meta = {
         "fps_def_count": def_count,
         "fps_def_truncated": fps_def_trunc,
@@ -2139,7 +2141,8 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         prior, previous, last_time = set(), None, None
         for event in events:
             tip, base, when = event["after"], event.get("before"), ts(event["timestamp"])
-            creation = event.get("activity_type") == "branch_creation"
+            ev_kind = event.get("activity_type")
+            creation = ev_kind == "branch_creation"
             if not creation and base and base != zero and base != previous:
                 before = _reachable(graph, base)
                 if previous in before:
@@ -2174,7 +2177,12 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             # Re-creations need their own evidence, even when the old default ref has disappeared.
             if creation:
                 prior = set()
-            hit = inspect(tip, when, event["activity_type"], prior)
+            # For a force_push (E3b part B), commits already reachable from `before` (or `prior`)
+            # were already on the default branch (e.g. a genuine reset to an ancestor stays clean),
+            # while newly introduced commits not reachable from `before` are checked at `when`.
+            if ev_kind == "force_push" and base and base != zero:
+                prior = prior | _reachable(graph, base)
+            hit = inspect(tip, when, ev_kind, prior)
             if hit:
                 return hit, best_cap()
             prior.update(_reachable(graph, tip, prior))

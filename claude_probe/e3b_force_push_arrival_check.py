@@ -143,10 +143,22 @@ def case_e3b_force_push_delivery(forger=True):
                           {"push": push, "force_push": fp}, push)
 
 
+def case_e3b_honest_reset_to_ancestor():
+    # Honest control: force_push resets `main` back to an old ancestor already in `before` (2018-01-02).
+    # Must NOT trigger B7 stale arrival or UNSUPPORTED/CONTRADICTED.
+    r0 = mk("a" * 40, "2018-01-02T10:00:00Z", "Initial commit", tree="t_r0", gh_signed=True)
+    c1 = mk("b" * 40, "2026-12-08T10:00:00Z", "bad experiment", [r0["sha"]], tree="t_c1")
+    push = [{"id": 1, "activity_type": "push", "ref": "refs/heads/main", "before": r0["sha"], "after": c1["sha"], "timestamp": "2026-12-08T10:05:00Z"}]
+    fp = [{"id": 2, "activity_type": "force_push", "ref": "refs/heads/main", "before": c1["sha"], "after": r0["sha"], "timestamp": "2026-12-09T10:05:00Z"}]
+    return run_graph_stub("x/e3b-reset", "2018-01-01T00:00:00Z", [c1, r0], r0["sha"],
+                          {"push": push, "force_push": fp}, push)
+
+
 if __name__ == "__main__":
     orig = case_original_e3b_with_push_logged()
     fp_f = case_e3b_force_push_delivery(True)
     fp_h = case_e3b_force_push_delivery(False)
+    fp_reset = case_e3b_honest_reset_to_ancestor()
 
     checks = [
         ("E3b original (delivering push logged): already caught -> UNSUPPORTED",
@@ -155,6 +167,8 @@ if __name__ == "__main__":
          fp_f["verdict"], fp_f["verdict"] == "UNSUPPORTED"),
         ("E3b residual honest (2026 commit delivered by force_push on dormant 2018 web-flow repo): must NOT be UNSUPPORTED/CONTRADICTED",
          fp_h["verdict"], fp_h["verdict"] in ("CONSISTENT, NOT CONFIRMED", "CORROBORATED")),
+        ("E3b honest reset (force_push reset back to 2018 ancestor): must NOT be UNSUPPORTED/CONTRADICTED",
+         fp_reset["verdict"], fp_reset["verdict"] in ("CONSISTENT, NOT CONFIRMED", "CORROBORATED")),
     ]
     ok = True
     for label, verdict, good in checks:
