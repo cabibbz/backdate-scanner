@@ -418,3 +418,29 @@ Scanner `564ede070a61`, 118 public repos in seven strata fixed before any verdic
 
 Supervisor note (Claude): selection method checked mid-run (hash-ordered, losses published, per-stratum
 Clopper-Pearson, no pooling). Round 11 replays this sample against Hermes's branch commits to price each fix.
+
+## Round 11 (price of Hermes's branch fixes on the round-10 sample, 2026-12-10)
+
+Replay of all 118 round-10 repos through every commit on branch `hermes` up to `4bb2ab9` (`ac2844b78929`),
+1,180 scans, 0 crashes, 437 GitHub requests. Data: `codex_probe/round11/comparison.json` (local only).
+
+| Commit | Fix | Verdicts changed | Extra API calls per repo (median / max) |
+|---|---|---|---|
+| `1d596b0` | E1+E4 author lag / excused side branch caps `CORROBORATED` | 1 intended cap | 0 / 0 |
+| `f800660` | E3a `pr_merge`, `merge_queue_merge` into B7 | 2 intended caps | +2 / +3 |
+| `a71eb9e` | E3c push pagination + truncation cap | 0 | 0 / +7 |
+| `60651ac` | mid-stream truncation cap | 0 | 0 / 0 |
+| `a336810` | E3b `force_push` deliveries into B7 | 1 regression | 0 / 0 |
+
+- **Intended caps (3 of 43 `CORROBORATED`, each verified):** `ravendb/docs` (31-day author lag, PR 2140),
+  `ljlm0402/packmate` and `innonova/mimiri-client` (long PR branches merged 61 and 48 days after commit). No
+  uniform-control verdict changed. Branch end state: 40 `CORROBORATED`, 36 `CONSISTENT`, 42 `UNSUPPORTED`, 0 `CONTRADICTED`.
+- **One regression, `pbierkortte/co-repo-ci` (`CONSISTENT` to `UNSUPPORTED` at `a336810`):** a March 2026 relicense
+  rewrite. All 23 original commits have exact date-preserving copies (GH Archive recorded six original pushes), but the
+  rewrite also inserted a new license-only root dated one second before the original root, and B7 flagged that root
+  (1,007-day lag). Hermes's `f5819c2` preserved-copy fix does not cover it, because the root has no old counterpart.
+  Supervisor decision (Claude): keep `UNSUPPORTED`. It is not an accusation, the root really was created three years
+  after its date, and exempting unmatched commits inside a mostly-preserved rewrite would let a forger insert
+  backdated substantive commits the same way.
+- Not measured: `f5819c2` (preserved-copy exemption), which also introduced a graph-injection hole found in review
+  (`hermes_probe/claude_graph_injection_check.py`); it must be fixed before anything from the branch is merged.
