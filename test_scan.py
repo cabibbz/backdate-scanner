@@ -11,6 +11,7 @@ Usage:
 import argparse
 import base64
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -27,6 +28,78 @@ if not os.environ.get("GH_TOKEN"):
         pass
 
 import scan
+
+
+class ContentSelectionTests(unittest.TestCase):
+    def check(self, files, **options):
+        entries, contents, reads = [], {}, []
+        for path, body in files:
+            raw = body.encode()
+            oid = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+            entries.append(dict(type="blob", sha=oid, path=path, size=len(raw)))
+            contents[oid] = base64.b64encode(raw).decode()
+
+        def api(route):
+            if "/git/trees/" in route:
+                return {"tree": entries}
+            oid = route.rsplit("/", 1)[1]
+            reads.append(oid)
+            return {"content": contents[oid]}
+
+        date = {"date": "2019-03-01T00:00:00Z"}
+        commit = {"sha": "tip", "commit": {"tree": {"sha": "tree"}, "author": date, "committer": date}}
+        with patch.object(scan, "api", api):
+            hits, notes = scan.check_content_epochs("org/project", commit, check_external=False, **options)
+        return hits, notes, reads
+
+    def test_duplicate_workflows_leave_room_for_distinct_evidence(self):
+        files = [(f".github/workflows/a{i:02}.yml", "name: ordinary job") for i in range(20)]
+        files.append((".github/workflows/z.yml", "runs-on: ubuntu-24.04"))
+        hits, _, reads = self.check(files)
+        self.assertTrue(any(h.startswith("C19") for h in hits))
+        self.assertEqual(len(reads), 2)
+
+    def test_same_blob_across_paths_and_classes_keeps_path_rules(self):
+        files = [(p, "# arXiv:2301.12345") for p in ("tests/ref.py", "ref.py", "README.md")]
+        hits, notes, reads = self.check(files)
+        self.assertTrue(any(h.startswith("C12") and "ref.py" in h for h in hits))
+        self.assertTrue(any(h.startswith("C12") and "tests/ref.py" in h for h in notes))
+        self.assertEqual(len(reads), 1)
+
+    def test_trivial_blobs_keep_path_only_rules(self):
+        hits, _, reads = self.check([("uv.lock", ""), ("one.md", "a"), ("two.py", "\n")])
+        self.assertTrue(any(h.startswith("C8") and "uv.lock" in h for h in hits))
+        self.assertEqual(reads, [])
+
+    def test_partial_workflow_counts_and_path_order(self):
+        files = [(f".github/workflows/{i:03}.yml", f"name: ordinary job {i}") for i in range(60)]
+        missing = []
+        _, _, reads = self.check(files, no_data=missing)
+        self.assertEqual(len(set(reads)), 12)
+        self.assertTrue(any("workflows" in n and "12 of 60" in n for n in missing), missing)
+        _, _, renamed_reads = self.check([(p, b) for (p, _), (_, b) in zip(files, reversed(files))])
+        self.assertEqual(set(reads), set(renamed_reads))
+
+    def test_file_family_and_size_band_survive_a_crowded_tree(self):
+        files = [(f"mod{i}/requirements.txt", f"pkg{i}==1") for i in range(80)]
+        files.append(("z/Cargo.lock", "version = 4"))
+        files.extend((f".github/workflows/{i}.yml", f"name: ordinary job {i}") for i in range(80))
+        files.append((".github/workflows/z.yml", "#" * 300 + "\nruns-on: ubuntu-24.04"))
+        findings, _, _ = self.check(files)
+        self.assertTrue(any("Cargo.lock format v4" in h for h in findings))
+        self.assertTrue(any(h.startswith("C19") for h in findings))
+
+    def test_tree_budget_and_shared_cache(self):
+        files = []
+        for i in range(80):
+            files.extend([(f"m{i}/requirements.txt", f"library{i}==1"), (f"p{i}.py", f"CODE = {i}"),
+                          (f".github/workflows/{i}.yml", f"name: ordinary job {i}"), (f"d{i}.md", f"doc {i}")])
+        cache = {}
+        _, _, reads = self.check(files, blob_cache=cache)
+        self.assertEqual(len(reads), len(set(reads)))
+        self.assertLessEqual(len(reads), sum(scan.CONTENT_LIMITS.values()))
+        _, _, second_reads = self.check(files, blob_cache=cache)
+        self.assertEqual(second_reads, [])
 
 
 class UnitTests(unittest.TestCase):
@@ -1697,6 +1770,7 @@ if __name__ == "__main__":
     args, rest = ap.parse_known_args()
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(ContentSelectionTests))
     suite.addTests(loader.loadTestsFromTestCase(UnitTests))
     suite.addTests(loader.loadTestsFromTestCase(CodexRound5Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round8Tests))

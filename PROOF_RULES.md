@@ -91,9 +91,14 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
    GitHub's own July 2019 workflow and Poetry's own 2.0 lockfiles). Floors now use earliest verified
    availability including pre-releases, and a format is proof only when the claim precedes it by more than
    365 days; closer is a note. See `CODEX_REVIEW.md` round 5 for the date table and sources.
-3. **Fixed caps on attacker-controlled file lists** (manifests `[:6]`, `[:4]`, `MAX_PY_FILES`,
-   `MAX_TEXT_SCAN_FILES`) in tree order: decoy files that sort first (`aaa/package-lock.json`) could crowd out
-   the real one. Pattern 2, untested.
+3. ~~Fixed caps on attacker-controlled file lists~~ **mostly fixed (Codex round 14, `5ad99a8d309c`):** content checks
+   no longer take the head of tree order. Distinct blobs are deduplicated, empty and trivially small files skipped, and
+   each class has a budget (24 manifests, 12 workflows, 20 Python, 32 text) filled across file families and size bands
+   by a keyed hash with a per-run secret key, so a forger cannot rank decoys ahead of evidence. Over budget, `no_data`
+   says `read N of M` and gives `BDSCAN_SAMPLE_KEY` to reproduce. **Residual:** many distinct decoys in one family and
+   size band still dilute coverage (e.g. 24 distinct workflows: each read with probability 12/24). Measured on the
+   118-repo sample: manifests read 109/199 -> 155/199, workflows 104/178 -> 155/178; no verdict changed; content blob
+   reads 1,574 -> 1,750. Repro: `claude_probe/decoy_cap_check.py`.
 4. ~~Existed-by bounds from a recorded descendant~~ and ~~per-SHA fork provenance~~: done in round 6.
 5. Codex round 3 #12: C16 should compare the committer date against the matching signer's key.
 6. Object rules (C1, C7, C17, C18 rule 1) should report "commit object created after its claimed date"

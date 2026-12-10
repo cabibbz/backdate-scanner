@@ -471,3 +471,16 @@ base of PR 314 before `main` existed). No new caps, regressions, accusations or 
 
 Supervisor (Claude): branch `hermes` merged into `main` as `f24c9f7` (`scan.py` `09e8232d6b8c`); full suite 66/66
 (58 offline, 8 live). Hermes retired from this project by the owner the same day; Codex and Claude continue.
+
+## Round 14 (Codex implemented decoy-resistant content selection, 2026-12-10)
+
+First round after Hermes was retired: Codex implements, Claude reviews. Open item 3 / E6. Claude's repro
+`decoy_cap_check.py`: a 2021-dated workflow using `ubuntu-24.04` is `CONTRADICTED`, but four empty earlier-sorting
+workflows made it `UNSUPPORTED`. Codex's design: per-class budgets of distinct blobs, trivial blobs skipped, slots spread
+over file families and size bands, ranked by a keyed BLAKE2 hash with a per-process secret key. Six new selection tests
+fail on the old code. Replay of the 118 repos: no verdict changed; coverage manifests 109/199 -> 155/199, workflows
+104/178 -> 155/178, Python 124/435 -> 217/410, text 1,237/13,629 -> 1,762/12,946; blob reads +11% (median 0, max +20).
+
+Supervisor (Claude): the key was neither reported nor settable, so an over-budget scan could not be reproduced. Added
+`BDSCAN_SAMPLE_KEY` (64 hex) and the key in the `read N of M` `no_data` line. `scan.py` `5ad99a8d309c`; full suite 72/72
+(64 offline, 8 live); decoy probe moved into `claude_probe/`.

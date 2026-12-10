@@ -11,15 +11,15 @@ Git commit dates are written by whoever makes the commit, so any date can be fak
 
 ## Status (2026-12-10)
 
-- `scan.py` sha256 prefix `09e8232d6b8c`.
-- `test_scan.py`: 66 tests (58 offline, 8 live). All 66 pass.
+- `scan.py` sha256 prefix `5ad99a8d309c`.
+- `test_scan.py`: 72 tests (64 offline, 8 live). All 72 pass.
   - The offline suite (`python test_scan.py --unit-only`) also runs every script in `claude_probe/` and requires each one to exit 0.
   - The 8 live tests scan the author's specimen and lab repos, which are private, so the live tests pass only with the author's token.
 - Measured on 118 public repos chosen to be hard for it (Codex rounds 10 to 13): 0 false accusations (0 of 40 on a uniform random control, 0 to 8.81% at 95%).
 - Known open items are ranked under "Still open" in `PROOF_RULES.md`. The main ones:
   - Renamed default branches: 17 of 28 honest renamed repos are still `UNSUPPORTED` (was 26), mostly old branches with very long logs or records that GitHub no longer serves.
   - A forger who makes the treeless `git fetch` time out pushes the arrival check onto its REST fallback.
-  - Content checks read at most 6 manifest files per tree, so decoy files can crowd out the real ones.
+  - Content checks read a budget of distinct files per tree (24 manifests, 12 workflows, 20 Python, 32 text), chosen with a per-run secret key so decoys cannot be placed ahead of real evidence. Many distinct decoys in the same family still dilute coverage; the scan reports `read N of M` with the key to reproduce the run (`BDSCAN_SAMPLE_KEY`).
 
 ## Layout
 

@@ -108,8 +108,16 @@ MAX_BRANCH_SWAPS = 15          # branch_deletion -> branch_creation pairs examin
 MAX_DANGLING_TIPS = 15         # global OLD_POOL tips compared against live tips (closes N3, N4, N5)
 PAIR_DEPTH = 100               # commits walked back per tip (1 API call at per_page=100)
 MAX_EXTRA_BRANCHES = 10        # non-default branches sampled
-MAX_PY_FILES = 15              # .py files AST-checked at HEAD / oldest
-MAX_TEXT_SCAN_FILES = 20       # docs/code/license files scanned for arXiv/CVE/LICENSE/Dockerfile epochs
+# Per-tree distinct blob budgets. Independent quotas protect the smaller classes.
+CONTENT_LIMITS = {"manifests": 24, "workflows": 12, "python": 20, "text": 32}
+# Secret per run so a forger cannot rank decoys ahead of real evidence; reported in `no_data` whenever it
+# decided anything, and settable (64 hex chars) to reproduce a run exactly.
+CONTENT_SAMPLE_KEY = (bytes.fromhex(os.environ["BDSCAN_SAMPLE_KEY"]) if re.fullmatch(r"[0-9a-fA-F]{64}", os.environ.get("BDSCAN_SAMPLE_KEY", ""))
+                      else os.urandom(32))
+MANIFEST_RE = re.compile(
+    r"(^|/)(requirements[^/]*\.txt|package-lock\.json|cargo\.lock|cargo\.toml|pnpm-lock\.yaml|poetry\.lock|go\.mod|uv\.lock)$", re.I,
+)
+
 MAX_PKG_LOOKUPS = 12           # max external registry lookups per repo
 BLOB_OVERLAP_MIN_FILES = 1     # minimum shared (path, sha) blobs for perturbed twin check
 BLOB_OVERLAP_RATIO = 0.5       # fraction of old tree blobs still present in shifted new commit
@@ -1574,7 +1582,86 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
     }
 
 
-def check_content_epochs(name, commit_obj, check_external=True):
+def _content_candidates(blobs, include_python):
+    """Group eligible paths by check and file family without truncating tree order."""
+    groups = {kind: [] for kind in CONTENT_LIMITS}
+    for entry in blobs:
+        path = entry["path"]
+        base = os.path.basename(path).lower()
+        size = entry.get("size")
+        # Even the shortest supported dependency pin (a==1) requires four bytes.
+        if entry["sha"] == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391" or (size is not None and size < 4):
+            continue
+        if MANIFEST_RE.search(path):
+            if size is None or size < 2_000_000:
+                family = "requirements" if base.startswith("requirements") else base
+                groups["manifests"].append((family, entry))
+            continue
+        if size is not None and size >= 200_000:
+            continue
+        if path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml")):
+            if size is None or size >= len("runs-on:macos-14"):
+                groups["workflows"].append(("workflow", entry))
+        if include_python and path.endswith(".py"):
+            groups["python"].append(("python", entry))
+        if base == "dockerfile" or base.startswith("dockerfile.") or base.endswith(".dockerfile"):
+            family = "docker"
+        elif re.fullmatch(r"(license|notice|copying)(\.[a-z0-9_-]+)?", base) and not base.endswith((".py", ".js", ".ts", ".go", ".rs")):
+            family = "license"
+        elif base.endswith((".md", ".rst")):
+            family = "docs"
+        elif base.endswith((".py", ".txt")):
+            family = "source"
+        else:
+            continue
+        groups["text"].append((family, entry))
+    return groups
+
+
+def _select_content(candidates, limit):
+    """Sample unique objects within file families and size bands, independent of path order."""
+    eligible = {entry["sha"] for _, entry in candidates}
+    if len(eligible) <= limit:
+        return eligible
+
+    def rank(oid):
+        return hashlib.blake2b(oid.encode(), key=CONTENT_SAMPLE_KEY, digest_size=16).digest()
+
+    groups = {}
+    for family, entry in candidates:
+        # Treat unknown sizes as ordinary files; metadata is optional in local trees.
+        size = entry.get("size")
+        band = 1 if size is None else int(size >= 256) + int(size >= 4096)
+        groups.setdefault((family, band), set()).add(entry["sha"])
+    queues = [iter(heapq.nsmallest(limit, groups[key], key=rank)) for key in sorted(groups)]
+    chosen = set()
+    while queues and len(chosen) < limit:
+        active = []
+        for queue in queues:
+            oid = next((candidate for candidate in queue if candidate not in chosen), None)
+            if oid is not None:
+                chosen.add(oid)
+                if len(chosen) == limit:
+                    break
+                active.append(queue)
+        queues = active
+    return chosen
+
+
+def _read_content_blobs(name, oids, cache):
+    def read(oid):
+        result = api(f"/repos/{name}/git/blobs/{oid}")
+        if result and result.get("content") is not None:
+            return base64.b64decode(result["content"]).decode("utf-8", "replace")
+        return None
+
+    missing = sorted(oids - cache.keys())
+    if missing:
+        with ThreadPoolExecutor(6) as pool:
+            cache.update(zip(missing, pool.map(read, missing)))
+
+
+def check_content_epochs(name, commit_obj, check_external=True, *, no_data=None, blob_cache=None):
     """Class C content checks on a commit's tree:
     - File/lockfile path birth epochs (C8)
     - Lockfile format version epochs (C8)
@@ -1595,7 +1682,11 @@ def check_content_epochs(name, commit_obj, check_external=True):
 
     tree = api(f"/repos/{name}/git/trees/{tree_sha}?recursive=1")
     if not tree or "tree" not in tree:
+        if no_data is not None:
+            no_data.append(f"content {sha[:10]}: tree unavailable")
         return contradictions, notes
+    if tree.get("truncated") and no_data is not None:
+        no_data.append(f"content {sha[:10]}: recursive tree truncated; counts cover listed paths only")
     blobs = [e for e in tree["tree"] if e.get("type") == "blob"]
 
     def record_format(path, floor, label):
@@ -1613,17 +1704,38 @@ def check_content_epochs(name, commit_obj, check_external=True):
                 break
 
     # 2. Manifests & lockfiles: format epochs + pinned registry release dates
-    manifest_re = re.compile(
-        r"(^|/)(requirements[^/]*\.txt|package-lock\.json|cargo\.lock|cargo\.toml|pnpm-lock\.yaml|poetry\.lock|go\.mod|uv\.lock)$",
-        re.I,
-    )
-    manifests = [e for e in blobs if manifest_re.search(e["path"]) and e.get("size", 0) < 2_000_000][:6]
+    candidates = _content_candidates(blobs, claim_ts < iso_ts("2020-06-01"))
+    selected = set()
+    for kind, entries in candidates.items():
+        selected.update(_select_content(entries, CONTENT_LIMITS[kind]))
+    cache = {} if blob_cache is None else blob_cache
+    _read_content_blobs(name, selected, cache)
+
+    def covered(kind):
+        entries = candidates[kind]
+        eligible = {entry["sha"] for _, entry in entries}
+        available = {oid for oid in eligible if cache.get(oid) is not None}
+        if no_data is not None and len(available) < len(eligible):
+            no_data.append(f"content {sha[:10]} {kind}: read {len(available)} of {len(eligible)} eligible distinct blobs "
+                           f"(random sample; rerun with BDSCAN_SAMPLE_KEY={CONTENT_SAMPLE_KEY.hex()} to reproduce)")
+        # Preserve tree order for registry sampling. Equivalent copies share a parser run.
+        # Text severity and license rules also depend on the path.
+        seen = set()
+        for family, entry in entries:
+            oid, path = entry["sha"], entry["path"]
+            if oid not in available:
+                continue
+            context = family
+            if kind == "text":
+                # License suffixes have distinct exclusions in C14.
+                context = (family, os.path.basename(path).lower() if family == "license" else None, _example_path(path))
+            key = (oid, context)
+            if key not in seen:
+                seen.add(key)
+                yield entry, cache[oid]
+
     dep_candidates = []
-    for mf in manifests:
-        b = api(f"/repos/{name}/git/blobs/{mf['sha']}")
-        if not b or not b.get("content"):
-            continue
-        text = base64.b64decode(b["content"]).decode("utf-8", "replace")
+    for mf, text in covered("manifests"):
         if tomllib is None and os.path.basename(mf["path"]).lower() in ("cargo.toml", "cargo.lock", "poetry.lock"):
             notes.append(f"C8 format data unavailable for {mf['path']}: TOML parsing requires Python 3.11+ or tomli")
         for ep_iso, label in check_lockfile_format_epochs(mf["path"], text, claim_ts):
@@ -1633,16 +1745,7 @@ def check_content_epochs(name, commit_obj, check_external=True):
                 dep_candidates.append((mf["path"], eco, pkg, ver))
 
     # 2b. GitHub Actions workflow action/runner epochs (C19, zero external calls)
-    wf_blobs = [
-        e for e in blobs
-        if e["path"].startswith(".github/workflows/") and e["path"].endswith((".yml", ".yaml"))
-        and e.get("size", 0) < 200_000
-    ][:4]
-    for wf in wf_blobs:
-        b = api(f"/repos/{name}/git/blobs/{wf['sha']}")
-        if not b or not b.get("content"):
-            continue
-        text = base64.b64decode(b["content"]).decode("utf-8", "replace")
+    for wf, text in covered("workflows"):
         for code, ep_iso, detail in check_workflow_epochs(wf["path"], text, claim_ts):
             contradictions.append(f"{code} {sha[:10]} dated {day(claim_ts)} {detail}")
 
@@ -1669,65 +1772,28 @@ def check_content_epochs(name, commit_obj, check_external=True):
 
     # 3. Python AST syntax epochs (zero external calls) — Codex Finding #1: emit as notes (not hard CONTRADICTED proof)
     # because pre-release / PEP-prototype repos legitimately used draft syntax >1 year before final CPython release.
-    py_blobs = [e for e in blobs if e["path"].endswith(".py") and e.get("size", 0) < 200_000][:MAX_PY_FILES]
-    if py_blobs and claim_ts < iso_ts("2020-06-01"):
-        def check_py(e):
-            b = api(f"/repos/{name}/git/blobs/{e['sha']}")
-            if not b or not b.get("content"):
-                return []
-            src = base64.b64decode(b["content"]).decode("utf-8", "replace")
-            return [(e["path"], lbl, ep) for lbl, ep in check_python_syntax_epochs(src) if claim_ts < iso_ts(ep) - DAY]
+    for entry, src in covered("python"):
+        for label, epoch in check_python_syntax_epochs(src):
+            if claim_ts < iso_ts(epoch) - DAY:
+                notes.append(f"C11 {sha[:10]} dated {day(claim_ts)} uses {label} in {entry['path']}")
+                if len(notes) >= 6:
+                    break
 
-        with ThreadPoolExecutor(6) as pool:
-            for hits in pool.map(check_py, py_blobs):
-                for fpath, lbl, ep in hits:
-                    notes.append(
-                        f"C11 {sha[:10]} dated {day(claim_ts)} uses {lbl} in {fpath}"
-                    )
-                    if len(notes) >= 6:
-                        break
-
-    # 4. Self-dating text artifacts: arXiv (C12), CVE (C13 lead), LICENSE copyright (C14), Dockerfile (C15)
+    # 4. Self-dating text artifacts
     now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
-    def _text_priority(e):
-        p = e["path"]
-        base = os.path.basename(p).lower()
-        if base == "dockerfile" or base.startswith("dockerfile.") or base.endswith(".dockerfile"):
-            return 0
-        if re.match(r"^(license|notice|copying)(\.[a-z0-9_-]+)?$", base) and not base.endswith((".py", ".js", ".ts", ".go", ".rs")):
-            return 1
-        if base.endswith((".md", ".rst")):
-            return 2
-        if base.endswith((".py", ".txt")):
-            return 3
-        return 9
-
-    text_cands = sorted(
-        (e for e in blobs if _text_priority(e) < 9 and e.get("size", 0) < 200_000 and not manifest_re.search(e["path"])),
-        key=_text_priority,
-    )[:MAX_TEXT_SCAN_FILES]
-    if text_cands:
-        def check_txt(e):
-            b = api(f"/repos/{name}/git/blobs/{e['sha']}")
-            if not b or not b.get("content"):
-                return []
-            txt = base64.b64decode(b["content"]).decode("utf-8", "replace")
-            return check_text_artifact_epochs(e["path"], txt, claim_ts)
-
-        with ThreadPoolExecutor(6) as pool:
-            for entry, hits in zip(text_cands, pool.map(check_txt, text_cands)):
-                for code, ep_iso, detail in hits:
-                    message = f"{code} {sha[:10]} dated {day(claim_ts)} {detail}"
-                    if iso_ts(ep_iso) > now_ts:
-                        notes.append(f"{message} (artifact date is in the future at scan time)")
-                    elif _example_path(entry["path"]):
-                        notes.append(f"{message} (test, fixture or example)")
-                    elif code == "C13":
-                        notes.append(f"{message} (unverified CVE reference)")
-                    else:
-                        contradictions.append(message)
-                    if len(contradictions) >= 16:
-                        break
+    for entry, text in covered("text"):
+        for code, ep_iso, detail in check_text_artifact_epochs(entry["path"], text, claim_ts):
+            message = f"{code} {sha[:10]} dated {day(claim_ts)} {detail}"
+            if iso_ts(ep_iso) > now_ts:
+                notes.append(f"{message} (artifact date is in the future at scan time)")
+            elif _example_path(entry["path"]):
+                notes.append(f"{message} (test, fixture or example)")
+            elif code == "C13":
+                notes.append(f"{message} (unverified CVE reference)")
+            else:
+                contradictions.append(message)
+            if len(contradictions) >= 16:
+                break
     return contradictions, notes
 
 
@@ -3013,8 +3079,10 @@ def scan(name, check_external=True, use_clone=False):
     oldest_commit = min(sample, key=lambda c: commit_dates(c)[2])
     if oldest_commit["sha"] != newest[0]["sha"] and oldest_commit["commit"].get("tree"):
         content_targets.append(oldest_commit)
+    content_cache = {}
     for target in content_targets:
-        c_hits, c_notes = check_content_epochs(name, target, check_external=check_external)
+        c_hits, c_notes = check_content_epochs(name, target, check_external=check_external,
+                                               no_data=out["no_data"], blob_cache=content_cache)
         out["contradictions"].extend(c_hits)
         out["notes"].extend(c_notes)
 
