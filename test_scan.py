@@ -1080,7 +1080,16 @@ class Round8Tests(unittest.TestCase):
             elif route.startswith("/activity?"):
                 query = scan.urllib.parse.parse_qs(route.split("?")[1])
                 kind = query.get("activity_type", [None])[0]
-                result = [e for e in events if e["activity_type"] == kind] if kind else list(events[:1])
+                ref_q = query.get("ref", [None])[0]
+                if kind:
+                    result = [e for e in events if e["activity_type"] == kind]
+                elif ref_q:
+                    result = list(events)
+                else:
+                    result = list(events[:1])
+                if ref_q:
+                    target_ref = ref_q if ref_q.startswith("refs/") else "refs/heads/" + ref_q
+                    result = [e for e in result if e.get("ref") == target_ref]
             elif route.startswith("/compare/"):
                 base, head = route.rsplit("/",1)[1].split("...")
                 newer, older = ancestors(head), ancestors(base)
@@ -1165,19 +1174,58 @@ class Round8Tests(unittest.TestCase):
         self.assertFalse(any(n.startswith("B7") for n in r["notes"]))
 
     def test_rename_direct_push_after_last_anchor(self):
-        # Supervisor review (Claude): only history under an earlier merged PR or release counts as re-delivered.
-        # A tip pushed straight to master after the last anchor has no earlier server record visible to the
-        # scanner, so the rename still reads as its arrival. Known precision cost (PROOF_RULES open item):
-        # reading the old branch's own logged pushes would recover it. Exempting the whole creation instead
-        # let a forger hide a backdated side branch (claude_probe/side_branch_and_rename_check.py).
+        # Open item 10 (flipped from UNSUPPORTED to CONSISTENT, NOT CONFIRMED):
+        # When the tip pushed directly to the replaced ref (`master`, or non-master like `9.x`)
+        # after the last PR/release is recorded in that ref's own `/activity` log on time,
+        # the rename to `main` clears B7. Without an old-ref delivery record, it still reads
+        # as stale (`UNSUPPORTED`).
         old = self.commit(self.merged, "2016-04-08T06:15:54Z")
         tip = self.commit(self.tip, "2023-10-25T23:15:11Z", self.merged)
         pr = dict(number=34, created_at="2016-03-30T18:43:49Z", merged_at="2016-04-08T06:15:54Z",
                   merge_commit_sha=self.merged)
-        events = [dict(self.creation(self.tip, self.rename), id=16869783960)]
-        r = self.scan_fixture([tip, old], events, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
-        self.assertEqual(r["verdict"], "UNSUPPORTED")
-        self.assertTrue(any(n.startswith("B7") and self.tip[:10] in n for n in r["notes"]), r["notes"])
+        # Case 1: direct push to `master` logged on time (2023-10-25) + rename deletion of `master`
+        events_with_prior = [
+            dict(id=16869783900, activity_type="push", ref="refs/heads/master",
+                 before=self.merged, after=self.tip, timestamp="2023-10-25T23:16:00Z"),
+            dict(self.creation(self.tip, self.rename), id=16869783960),
+            dict(id=16869788608, activity_type="branch_deletion", ref="refs/heads/master",
+                 before=self.tip, after="0" * 40, timestamp="2024-01-31T00:25:35Z"),
+        ]
+        r = self.scan_fixture([tip, old], events_with_prior, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any(n.startswith("B7") for n in r["notes"]), r["notes"])
+
+        # Case 2: non-master replaced ref (`9.x`, like drevops/vortex in Astra round 10)
+        events_9x = [
+            dict(id=16869783901, activity_type="push", ref="refs/heads/9.x",
+                 before=self.merged, after=self.tip, timestamp="2023-10-25T23:16:00Z"),
+            dict(self.creation(self.tip, self.rename), id=16869783960),
+            dict(id=16869788609, activity_type="branch_deletion", ref="refs/heads/9.x",
+                 before=self.tip, after="0" * 40, timestamp="2024-01-31T00:25:35Z"),
+        ]
+        r_9x = self.scan_fixture([tip, old], events_9x, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r_9x["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any(n.startswith("B7") for n in r_9x["notes"]), r_9x["notes"])
+
+        # Case 3: no old-ref record at all -> still UNSUPPORTED (cannot excuse without evidence)
+        events_no_prior = [dict(self.creation(self.tip, self.rename), id=16869783960)]
+        r_no = self.scan_fixture([tip, old], events_no_prior, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r_no["verdict"], "UNSUPPORTED")
+        self.assertTrue(any(n.startswith("B7") and self.tip[:10] in n for n in r_no["notes"]), r_no["notes"])
+
+        # Case 4 (forger): push backdated 2017 history to `master` on rename day and immediately rename
+        # to `main` -> old-ref delivery itself is stale -> must stay UNSUPPORTED!
+        fake_old = self.commit("9" * 40, "2017-02-01T10:00:00Z", self.merged)
+        events_forger = [
+            dict(id=16869783950, activity_type="push", ref="refs/heads/master",
+                 before=self.merged, after=fake_old["sha"], timestamp="2024-01-31T00:24:00Z"),
+            dict(self.creation(fake_old["sha"], self.rename), id=16869783960),
+            dict(id=16869788610, activity_type="branch_deletion", ref="refs/heads/master",
+                 before=fake_old["sha"], after="0" * 40, timestamp="2024-01-31T00:25:35Z"),
+        ]
+        r_forger = self.scan_fixture([fake_old, old], events_forger, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r_forger["verdict"], "UNSUPPORTED")
+        self.assertTrue(any(n.startswith("B7") and fake_old["sha"][:10] in n for n in r_forger["notes"]), r_forger["notes"])
 
     def test_rename_and_issue_only(self):
         # kazu-yamamoto/dns, /activity id 16869783960 and PR #34, with intermediate commits elided.

@@ -1946,7 +1946,7 @@ def _first_parent_or_new_root(graph, tip, added):
 
 def _stale_default_arrival(name, branch, head, commits, creations, pushes, observed, inherited,
                            prs, releases, notes, no_data, deliveries_truncated=False,
-                           trunc_boundary=None, created=None):
+                           trunc_boundary=None, created=None, deletions=None):
     """Find a stale delivery using pinned Git history and times observed on the default ref.
     Returns (stale_note_or_None, cap_note_or_None).
     - stale_note: committer-date staleness (>30d) -> drives UNSUPPORTED.
@@ -1961,6 +1961,102 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
     if not events:
         return None, None
     zero = "0" * 40
+
+    # Open item 10 (renamed default branches): identify replaced prior ref(s) from the
+    # activity log (never by hardcoded branch name alone):
+    #   1. Any `branch_deletion` whose `before` matches a default-branch `branch_creation`'s
+    #      `after`, or occurred within 7 days of the creation (catches `9.x`, `develop`, `master`, etc.).
+    #   2. Any other ref whose recent `push` / `pr_merge` / `force_push` activity delivered
+    #      a SHA that is the created tip or an ancestor (via one untyped recent-activity scan
+    #      when no deletion matched, e.g. rename where the old ref wasn't deleted or fell outside
+    #      the deletion window).
+    # Request cost: 0 extra calls when there is no default-branch `branch_creation`; when there
+    # is one, 1 untyped activity scan (only if needed) + 1 paginated activity query per candidate
+    # prior ref (max 2 refs, max 2 pages each -> typical +1..2 requests, worst case +5 requests).
+    prior_ref_events = {}
+    prior_ref_tips = set()
+    def_creations = [e for e in events if e.get("activity_type") == "branch_creation"]
+    if def_creations:
+        cand_old_refs = []
+        seen_old = {ref}
+        creation_tips = {e["after"] for e in def_creations}
+        for d in (deletions or ()):
+            dref = d.get("ref") or ""
+            if not dref.startswith("refs/heads/") or dref in seen_old:
+                continue
+            if d.get("before") in creation_tips or any(
+                abs(ts(d["timestamp"]) - ts(c["timestamp"])) <= 7 * DAY
+                for c in def_creations if d.get("timestamp")
+            ):
+                seen_old.add(dref)
+                cand_old_refs.append(dref)
+        # If no deletion matched (or as a second signal for non-deleted replaced refs like
+        # MionKit/mion or masterpointio/masterpoint.io), look at all-ref recent push/pr_merge
+        # activity before the creation to discover refs carrying ancestral tips.
+        if not cand_old_refs:
+            untyped, _ = _paginate_activity(
+                f"/repos/{name}/activity?activity_type=push&direction=desc&per_page=100",
+                max_pages=1,
+            )
+            max_cre_ts = max(ts(c["timestamp"]) for c in def_creations)
+            sample_shas = {c["sha"] for c in commits} | creation_tips
+            for ev in (untyped or ()):
+                eref = ev.get("ref") or ""
+                if not eref.startswith("refs/heads/") or eref in seen_old or not ev.get("timestamp"):
+                    continue
+                if ts(ev["timestamp"]) <= max_cre_ts and (ev.get("after") in sample_shas or ev.get("before") in sample_shas):
+                    seen_old.add(eref)
+                    cand_old_refs.append(eref)
+            # If still empty, take the most recent pre-creation push ref (verified by ancestry below)
+            if not cand_old_refs:
+                for ev in (untyped or ()):
+                    eref = ev.get("ref") or ""
+                    if not eref.startswith("refs/heads/") or eref in seen_old or not ev.get("timestamp"):
+                        continue
+                    if ts(ev["timestamp"]) <= max_cre_ts:
+                        seen_old.add(eref)
+                        cand_old_refs.append(eref)
+                        if len(cand_old_refs) >= 2:
+                            break
+        for old_ref in cand_old_refs[:2]:
+            old_short = urllib.parse.quote(old_ref[len("refs/heads/"):], safe="")
+            # One untyped per-ref activity read captures push, pr_merge, merge_queue_merge,
+            # and force_push in a single paginated stream (up to 2 pages = 200 newest events).
+            rows, _ = _paginate_activity(
+                f"/repos/{name}/activity?ref={old_short}&direction=desc&per_page=100",
+                max_pages=2,
+            )
+            old_evs = [
+                row for row in (rows or ())
+                if isinstance(row, dict)
+                and row.get("ref") == old_ref
+                and row.get("activity_type") in ("push", "pr_merge", "merge_queue_merge", "force_push")
+                and row.get("after")
+                and row.get("timestamp")
+            ]
+            # Fallback for offline stubs that only route `activity_type=push` queries
+            if not old_evs:
+                prows, _ = _paginate_activity(
+                    f"/repos/{name}/activity?activity_type=push&ref={old_short}&direction=desc&per_page=100",
+                    max_pages=2,
+                )
+                old_evs = [
+                    row for row in (prows or ())
+                    if isinstance(row, dict)
+                    and row.get("ref") == old_ref
+                    and row.get("activity_type") in ("push", "pr_merge", "merge_queue_merge", "force_push")
+                    and row.get("after")
+                    and row.get("timestamp")
+                ]
+            if old_evs:
+                old_evs.sort(key=lambda e: (e["timestamp"], e.get("id", 0)))
+                prior_ref_events[old_ref] = old_evs
+                for e in old_evs:
+                    for field in ("before", "after"):
+                        s = e.get(field)
+                        if s and s != zero:
+                            prior_ref_tips.add(s)
+
     graph = {
         c["sha"]: (
             ts(c["commit"]["committer"]["date"]),
@@ -1970,7 +2066,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         for c in commits if "parents" in c
     }
     msg_by_sha = {c["sha"]: (c["commit"].get("message") or "") for c in commits if "commit" in c}
-    tips = {s for e in events for s in (e.get("before"), e["after"]) if s and s != zero} | {head}
+    tips = {s for e in events for s in (e.get("before"), e["after"]) if s and s != zero} | {head} | prior_ref_tips
     needed = set()
     for tip in tips:
         needed.update(_reachable(graph, tip, needed))
@@ -2158,6 +2254,118 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             return qualifies()
         return set()
 
+    def _prior_ref_redelivery(tip, when, ancestors, local_graph):
+        """Open item 10: when the default branch is created (e.g. rename from `master` or `9.x`),
+        evaluate deliveries on the replaced prior ref(s) at their own server timestamps.
+        - Commits observed on the prior ref (and their ancestors) before `when` take those
+          earlier server observation times, so honest renames whose tip was pushed directly
+          after the last PR/release clear B7.
+        - Each prior-ref delivery gets the same staleness test at its own timestamp, so a
+          forger who pushes backdated history to `master` and immediately renames to `main`
+          is still caught (returns `stale_old_hit` -> UNSUPPORTED).
+        - Only commits reachable from a prior-ref observation are covered; any new history
+          first introduced at the `main` creation (e.g. N17c) remains unchecked and caught."""
+        if not prior_ref_events:
+            return set(), None, None
+        covered = set()
+        stale_old_hit = None
+        cap_old_hit = None
+        matched_records = []
+        for old_ref, evs in prior_ref_events.items():
+            old_short = old_ref[len("refs/heads/"):]
+            rel_evs = [e for e in evs if ts(e["timestamp"]) <= when]
+            if not rel_evs:
+                continue
+            old_obs = {}
+            for e in rel_evs:
+                ev_t = ts(e["timestamp"])
+                for field in ("before", "after"):
+                    s = e.get(field)
+                    if s and s != zero and s in local_graph:
+                        if s not in old_obs or ev_t < old_obs[s]:
+                            old_obs[s] = ev_t
+            if not old_obs:
+                continue
+            old_bounds = _propagate_bounds({sha: entry[1] for sha, entry in local_graph.items()}, old_obs, {})
+            witnesses = []
+            for e in rel_evs:
+                ev_t = ts(e["timestamp"])
+                for field in ("after", "before"):
+                    s = e.get(field)
+                    if s and s != zero and s in ancestors and s in local_graph:
+                        witnesses.append((s, ev_t, e))
+            if not witnesses:
+                continue
+            # Evaluate every prior-ref delivery in chronological order at its own timestamp
+            old_prior = set()
+            old_stale = set()
+            for e in rel_evs:
+                ev_t = ts(e["timestamp"])
+                ev_tip = e["after"]
+                ev_base = e.get("before")
+                if ev_tip not in local_graph:
+                    continue
+                if ev_base and ev_base != zero and ev_base in local_graph:
+                    old_prior |= _reachable(local_graph, ev_base)
+                old_added = _reachable(local_graph, ev_tip, old_prior)
+                for s in old_added:
+                    if s not in ancestors or s in inherited:
+                        continue
+                    eff_t = min(ev_t, observed.get(s, ev_t), old_bounds.get(s, ev_t))
+                    c_date = local_graph[s][0]
+                    if eff_t - c_date > STALE_ARRIVAL_DAYS * DAY:
+                        old_stale.add((c_date, s, eff_t, e.get("activity_type", "push"), ev_tip, old_short))
+                    else:
+                        a_date = _adate(local_graph[s])
+                        if eff_t - a_date > STALE_ARRIVAL_DAYS * DAY and cap_old_hit is None:
+                            lag = (eff_t - a_date) / DAY
+                            cap_old_hit = (
+                                a_date, s,
+                                f"corroboration withheld: prior ref {old_short} {e.get('activity_type', 'push')} on {day(ev_t)} "
+                                f"delivered commit {s[:10]} claiming author date {day(a_date)} ({lag:,.0f} days earlier); "
+                                f"rebases and cherry-picks look the same",
+                            )
+                old_prior.update(old_added)
+            if old_stale and stale_old_hit is None:
+                c_date, s, eff_t, ev_k, ev_tip, oshort = min(old_stale, key=lambda x: (x[0], x[1]))
+                lag = (eff_t - c_date) / DAY
+                where = "" if s == ev_tip else f" (non-tip commit {s[:10]} under tip {ev_tip[:10]})"
+                stale_old_hit = (
+                    f"B7 prior ref {oshort} {ev_k} on {day(eff_t)} delivered commit {s[:10]}{where} "
+                    f"claiming committer date {day(c_date)} (at least {lag:,.0f} days earlier)"
+                )
+            stale_shas = {x[1] for x in old_stale}
+            ref_covered = set()
+            for wsha, wt, we in witnesses:
+                ref_covered.update(_reachable(local_graph, wsha, ref_covered))
+            # Commits already in `before` of the earliest logged event on a pre-2023-03-07 repo
+            # predate /activity logging and were already on the old ref before logging began.
+            pre_log_present = set()
+            if created is not None and created < ACTIVITY_LOG_START:
+                eb = rel_evs[0].get("before")
+                if eb and eb != zero and eb in local_graph:
+                    pre_log_present = _reachable(local_graph, eb)
+            valid_covered = set()
+            for s in ref_covered:
+                if s in stale_shas:
+                    continue
+                if s in pre_log_present:
+                    valid_covered.add(s)
+                    continue
+                ob_t = min(old_bounds.get(s, when), observed.get(s, when))
+                if ob_t - local_graph[s][0] <= STALE_ARRIVAL_DAYS * DAY:
+                    valid_covered.add(s)
+            if valid_covered:
+                covered.update(valid_covered)
+                wsha, wt, we = max(witnesses, key=lambda x: x[1])
+                matched_records.append(f"prior ref {old_short} {we.get('activity_type', 'push')} {day(wt)} ({wsha[:10]})")
+        if matched_records and stale_old_hit is None:
+            notes.append(
+                f"{branch} creation on {day(when)} re-delivered history already observed on "
+                f"{', '.join(matched_records[:2])}"
+            )
+        return covered, stale_old_hit, cap_old_hit
+
     def covered_by(anchors, local_graph):
         covered = set()
         for sha in anchors:
@@ -2252,6 +2460,15 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                 anchors_covered = covered_by(anchors, graph)
                 candidates -= anchors_covered
                 author_candidates -= anchors_covered
+            if candidates or author_candidates:
+                prior_cov, prior_stale_hit, prior_cap_hit = _prior_ref_redelivery(tip, when, added | prior, graph)
+                if prior_stale_hit:
+                    return prior_stale_hit
+                if prior_cap_hit:
+                    record_cap(*prior_cap_hit)
+                if prior_cov:
+                    candidates -= prior_cov
+                    author_candidates -= prior_cov
         if candidates and prior and any(len(graph[s][1]) > 1 for s in added):
             kept = _first_parent_or_new_root(graph, tip, added)
             floor = published_floor(added, prior)
@@ -2644,6 +2861,7 @@ def scan(name, check_external=True, use_clone=False):
         deliveries_truncated=bool(act_meta.get("deliveries_def_truncated")),
         trunc_boundary=act_meta.get("deliveries_trunc_boundary"),
         created=created,
+        deletions=dels,
     )
     stale_arrival_detected = bool(stale_note)
     corroboration_capped = bool(b7_cap_note)
