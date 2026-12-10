@@ -397,3 +397,24 @@ Supervisor notes (Claude), result `564ede070a61`:
 **Unverified verdict effects.** I found no historical tag-target change in the capture and established no verdict change from the interrupted cursor. Across 48 public histories, **0 of 63,434** commits with a server observation bound had a committer date more than one day after that bound. The existing Software Heritage identity test passed. A full offline `scan.scan()` replay of unchanged `kazu-yamamoto/dns` returned `UNSUPPORTED` with no missing responses or Git objects. [Full-scan replay](C:/Users/me/Desktop/backdate-scanner/codex_probe/round9/recorded_scan.py)
 
 **GitHub API requests used: 0.**
+
+## Round 10 (false accusations measured on hard honest strata, 2026-12-10)
+
+Scanner `564ede070a61`, 118 public repos in seven strata fixed before any verdict was read, external checks on,
+2,493 of 2,500 GitHub requests. Full report: `codex_probe/round10/REPORT.md` (local only).
+
+- **0 of 118 `CONTRADICTED`.** Uniform repository-ID control: 0/40 (exact 95% interval 0 to 8.81%). Hard strata:
+  renamed `main` 0/28, content features 0/15, frequent force-pushes 0/10 (113 force pushes exercised), signed 0/10,
+  mirrors 0/10, forks 0/5. No pooled rate: the enriched strata have no population weights.
+- **41 `UNSUPPORTED`**: 24 on stale delivery alone, 9 on stale delivery plus a pre-record date gap, 7 on the gap
+  alone, 1 on an inherited fork commit. 12 adjudicated: 4 default-ref re-deliveries, 4 mirror or upstream imports,
+  1 fork inheritance, 2 of unknown origin, 1 delayed push.
+- **Largest precision loss: renamed default branches** (PROOF_RULES open item 10). 26 of 28 logged `main`
+  creations were `UNSUPPORTED`; an earlier server record covered the flagged commit in 18 of them.
+- **Coverage gaps:** no run hit the B7 REST fallback, so its error rate is unmeasured. In the content stratum only
+  28 of 90 eligible manifest entries fell inside the six-file-per-tree cap (open item 3).
+- An offline replay through the pinned scanner reproduced all 118 verdicts, findings and B7 messages
+  (`native_replay.py`), so later scanner versions can be compared on the same sample.
+
+Supervisor note (Claude): selection method checked mid-run (hash-ordered, losses published, per-stratum
+Clopper-Pearson, no pooling). Round 11 replays this sample against Hermes's branch commits to price each fix.

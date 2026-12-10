@@ -82,8 +82,11 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
 
 ## Still open, ranked
 
-1. **The false-accusation rate is only bounded, not established**: 0 of 20 random repos (0 to 16.1% at 95%).
-   A larger random sample, and one of repos with long histories and frequent force-pushes, would tighten it.
+1. **The false-accusation rate is only bounded, not established**: 0 of 20 random repos (round 4), then
+   **0 of 118** in Codex round 10 (2026-12-10, `564ede070a61`): 0/40 on a fresh uniform repository-ID control
+   (0 to 8.81% at 95%; 0/60 with round 4, 0 to 5.96%) and 0 on six deliberately hard strata (renamed `main`,
+   content features, frequent force-pushes, signed histories, mirrors, forks). Enriched strata carry no population
+   weights, so there is no pooled GitHub-wide rate. Data: `codex_probe/round10/REPORT.md`.
 2. ~~C8 format dates~~ **Done in Codex round 6** (`76d63ea22bed`): 8 of 11 floors were too late (they accused
    GitHub's own July 2019 workflow and Poetry's own 2.0 lockfiles). Floors now use earliest verified
    availability including pre-releases, and a format is proof only when the claim precedes it by more than
@@ -108,7 +111,7 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
    creation; 3 of 3 scanned were `UNSUPPORTED` for it. Data: `codex_probe/round8/rename_probe.json`. Fix in
    round 8: history under a merged PR or release from before the creation counts as re-delivered; an issue
    alone does not. **Still open:** a tip pushed straight to `master` after the last anchor reads as stale
-   (2 of the first 6 replayed renames). Next: read the old branch's own logged pushes.
+   (2 of the first 6 replayed renames). Next: read the old branch's own logged pushes. **Measured in Codex round 10:** 26 of 28 honest repos with a logged `main` creation were `UNSUPPORTED`, and an earlier server record covered the exact flagged commit in 18 of the 26 (old-ref pushes 14, PR head/base 12). Assigned to Hermes on branch `hermes`.
 12. ~~Mutable release tags as anchors (N18)~~ **fixed** (`564ede070a61`): only immutable releases anchor a
    re-delivery. Cost: renames anchored only by mutable releases fall back to PR anchors or `UNSUPPORTED`.
 11. **B7 falls back to REST when the git fetch fails** (120 s timeout): truncated ranges are skipped with a
