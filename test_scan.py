@@ -1227,6 +1227,69 @@ class Round8Tests(unittest.TestCase):
         self.assertEqual(r_forger["verdict"], "UNSUPPORTED")
         self.assertTrue(any(n.startswith("B7") and fake_old["sha"][:10] in n for n in r_forger["notes"]), r_forger["notes"])
 
+        # Case 5 (Round 9 truncation): old ref has >500 pushes before creation (asc read truncated).
+        # Push #501 in the unread middle delivers a stale 2020 commit before rename -> unread middle
+        # gets NO coverage, so B7 flags it at creation (`UNSUPPORTED`).
+        # Honest twin (push #501 delivers a fresh commit within 30d of creation) stays clean.
+        r0_t = self.commit("0" * 39 + "1", "2020-01-02T10:00:00Z")
+        r0_t["commit"]["committer"]["name"] = "GitHub"
+        r0_t["commit"]["verification"] = {"verified": True, "reason": "valid"}
+        c_list = [r0_t]
+        p_evs = []
+        prev_c = r0_t
+        base_d = dt.datetime(2023, 4, 1, 10, 0, tzinfo=dt.timezone.utc)
+        for i in range(1, 501):
+            ds = (base_d + dt.timedelta(hours=3 * i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ci = self.commit(f"{i+1:040x}", ds, prev_c["sha"])
+            c_list.append(ci)
+            p_evs.append(dict(id=2000 + i, activity_type="push", ref="refs/heads/master",
+                              before=prev_c["sha"], after=ci["sha"], timestamp=ds))
+            prev_c = ci
+        for stale_mid, want in ((True, "UNSUPPORTED"), (False, "CORROBORATED")):
+            mid_date = "2021-05-01T10:00:00Z" if stale_mid else "2026-11-25T10:00:00Z"
+            mid_c = self.commit("e" * 40, mid_date, prev_c["sha"])
+            all_c = list(reversed(c_list + [mid_c]))
+            p_all = p_evs + [dict(id=9000, activity_type="push", ref="refs/heads/master",
+                                  before=prev_c["sha"], after=mid_c["sha"], timestamp="2026-11-26T10:00:00Z")]
+            cre_t = [self.creation(mid_c["sha"], "2026-12-01T10:00:00Z")]
+            del_t = [dict(id=9001, activity_type="branch_deletion", ref="refs/heads/master",
+                          before=mid_c["sha"], after="0" * 40, timestamp="2026-12-01T10:00:05Z")]
+            graph_t = {c["sha"]: (scan.ts(c["commit"]["committer"]["date"]), [p["sha"] for p in c["parents"]],
+                                  scan.ts(c["commit"]["author"]["date"])) for c in all_c}
+            def fake_trunc_api(path, headers=False, token=None, _all_c=all_c, _p_all=p_all, _cre=cre_t, _del=del_t):
+                res, hdr = [], {"Link": ""}
+                if path == "/repos/x/rt":
+                    res = dict(created_at="2020-01-01T00:00:00Z", default_branch="main", fork=False, private=False)
+                elif path.startswith("/repos/x/rt/commits?per_page=100"):
+                    pg = int(path.split("&page=")[1].split("&")[0]) if "&page=" in path else 1
+                    res = _all_c[(pg - 1) * 100: pg * 100]
+                    last = (len(_all_c) + 99) // 100
+                    if pg == 1 and last > 1:
+                        hdr = {"Link": f'<https://api.github.com/repos/x/rt/commits?per_page=100&page={last}>; rel="last"'}
+                elif "/activity?" in path:
+                    q = scan.urllib.parse.parse_qs(path.split("?", 1)[1])
+                    at = q.get("activity_type", [None])[0]
+                    rq = q.get("ref", [None])[0]
+                    direction = q.get("direction", ["desc"])[0]
+                    if at == "branch_creation":
+                        res = _cre
+                    elif at == "branch_deletion":
+                        res = _del
+                    elif at in (None, "push") and rq in ("master", "refs/heads/master"):
+                        off = int(q.get("after", ["0"])[0])
+                        rows = sorted(_p_all, key=lambda e: e["timestamp"], reverse=(direction == "desc"))
+                        res = rows[off:off + 100]
+                        if off + 100 < len(rows):
+                            hdr = {"Link": f'<https://api.github.com/repos/x/rt/activity?ref=master&direction={direction}&per_page=100&after={off + 100}>; rel="next"'}
+                    elif at is None and rq is None and direction == "asc" and q.get("per_page") == ["1"]:
+                        res = [_p_all[0]]
+                return (res, hdr) if headers else res
+            with self.subTest(stale_mid=stale_mid), patch.object(scan, "api", fake_trunc_api), \
+                    patch.object(scan, "_default_api", fake_trunc_api), \
+                    patch.object(scan, "_arrival_graph", return_value=graph_t):
+                rt = scan.scan("x/rt", check_external=False)
+                self.assertEqual(rt["verdict"], want, rt["notes"])
+
     def test_rename_and_issue_only(self):
         # kazu-yamamoto/dns, /activity id 16869783960 and PR #34, with intermediate commits elided.
         # Supervisor review: the created tip is the PR merge itself, so the whole rename is re-delivered history.

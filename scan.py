@@ -1962,21 +1962,29 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         return None, None
     zero = "0" * 40
 
-    # Open item 10 (renamed default branches): identify replaced prior ref(s) from the
-    # activity log (never by hardcoded branch name alone):
+    # Open item 10 + Round 9 fix (renamed default branches): identify replaced prior ref(s)
+    # strictly from the activity log (never by hardcoded branch name and never an unrelated ref):
     #   1. Any `branch_deletion` whose `before` matches a default-branch `branch_creation`'s
     #      `after`, or occurred within 7 days of the creation (catches `9.x`, `develop`, `master`, etc.).
-    #   2. Any other ref whose recent `push` / `pr_merge` / `force_push` activity delivered
-    #      a SHA that is the created tip or an ancestor (via one untyped recent-activity scan
-    #      when no deletion matched, e.g. rename where the old ref wasn't deleted or fell outside
-    #      the deletion window).
-    # Request cost: 0 extra calls when there is no default-branch `branch_creation`; when there
-    # is one, 1 untyped activity scan (only if needed) + 1 paginated activity query per candidate
-    # prior ref (max 2 refs, max 2 pages each -> typical +1..2 requests, worst case +5 requests).
+    #   2. Any other ref whose `push` activity delivered a SHA already in the default branch's
+    #      sampled commits / creation tips before the creation (when no deletion matched).
+    # Read each candidate old ref OLDEST-FIRST (`direction=asc`, up to MAX_ACTIVITY_PAGES = 5 pages
+    # = 500 events, stopping once timestamps pass the latest creation) so:
+    #   - `pre_log_present` is granted ONLY from the `before` of the ref's genuinely first logged
+    #     event (and only if that event was not itself a `branch_creation` with zero before).
+    #   - If the asc read is truncated before the creation time, the unread middle gets NO coverage
+    #     (those commits stay subject to B7 at the creation).
+    #   - Only refs whose last logged pre-creation `after` is the created tip or one of its
+    #     ancestors qualify as a replaced ref.
+    # Request cost per rename: 0 calls when there is no default-branch `branch_creation`;
+    # typical +1 call per candidate old ref (<=100 old-ref events, max 2 refs); worst-case
+    # +1 discovery call (only when no deletion matched) + up to 5 pages x 2 refs = 11 calls.
     prior_ref_events = {}
+    prior_ref_meta = {}
     prior_ref_tips = set()
     def_creations = [e for e in events if e.get("activity_type") == "branch_creation"]
     if def_creations:
+        max_cre_ts = max(ts(c["timestamp"]) for c in def_creations)
         cand_old_refs = []
         seen_old = {ref}
         creation_tips = {e["after"] for e in def_creations}
@@ -1990,15 +1998,14 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             ):
                 seen_old.add(dref)
                 cand_old_refs.append(dref)
-        # If no deletion matched (or as a second signal for non-deleted replaced refs like
-        # MionKit/mion or masterpointio/masterpoint.io), look at all-ref recent push/pr_merge
-        # activity before the creation to discover refs carrying ancestral tips.
+        # If no deletion matched (e.g. replaced ref was kept or deleted outside the deletion page),
+        # scan recent pushes strictly for refs whose `after`/`before` already sits in our sampled
+        # history or creation tips (never an arbitrary unrelated ref — Round 9 #2).
         if not cand_old_refs:
             untyped, _ = _paginate_activity(
                 f"/repos/{name}/activity?activity_type=push&direction=desc&per_page=100",
                 max_pages=1,
             )
-            max_cre_ts = max(ts(c["timestamp"]) for c in def_creations)
             sample_shas = {c["sha"] for c in commits} | creation_tips
             for ev in (untyped or ()):
                 eref = ev.get("ref") or ""
@@ -2007,50 +2014,74 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                 if ts(ev["timestamp"]) <= max_cre_ts and (ev.get("after") in sample_shas or ev.get("before") in sample_shas):
                     seen_old.add(eref)
                     cand_old_refs.append(eref)
-            # If still empty, take the most recent pre-creation push ref (verified by ancestry below)
-            if not cand_old_refs:
-                for ev in (untyped or ()):
-                    eref = ev.get("ref") or ""
-                    if not eref.startswith("refs/heads/") or eref in seen_old or not ev.get("timestamp"):
-                        continue
-                    if ts(ev["timestamp"]) <= max_cre_ts:
-                        seen_old.add(eref)
-                        cand_old_refs.append(eref)
-                        if len(cand_old_refs) >= 2:
-                            break
         for old_ref in cand_old_refs[:2]:
             old_short = urllib.parse.quote(old_ref[len("refs/heads/"):], safe="")
-            # One untyped per-ref activity read captures push, pr_merge, merge_queue_merge,
-            # and force_push in a single paginated stream (up to 2 pages = 200 newest events).
-            rows, _ = _paginate_activity(
-                f"/repos/{name}/activity?ref={old_short}&direction=desc&per_page=100",
-                max_pages=2,
-            )
-            old_evs = [
-                row for row in (rows or ())
-                if isinstance(row, dict)
-                and row.get("ref") == old_ref
-                and row.get("activity_type") in ("push", "pr_merge", "merge_queue_merge", "force_push")
-                and row.get("after")
-                and row.get("timestamp")
+            # Read OLDEST-FIRST (`direction=asc`) up to MAX_ACTIVITY_PAGES (5 pages = 500 events),
+            # stopping early if a page already moves past `max_cre_ts`.
+            raw_rows = []
+            trunc = False
+            path_q = f"/repos/{name}/activity?ref={old_short}&direction=asc&per_page=100"
+            for page_idx in range(MAX_ACTIVITY_PAGES):
+                res = api(path_q, headers=True)
+                body, hdrs = res if (isinstance(res, tuple) and len(res) == 2) else (res, {})
+                if body is None:
+                    if page_idx > 0:
+                        trunc = True
+                    break
+                if not isinstance(body, list):
+                    if page_idx > 0:
+                        trunc = True
+                    break
+                raw_rows.extend(body)
+                if body and body[-1].get("timestamp") and ts(body[-1]["timestamp"]) > max_cre_ts:
+                    break
+                nxt = _next_link_path(hdrs)
+                if not nxt:
+                    break
+                if page_idx + 1 >= MAX_ACTIVITY_PAGES:
+                    trunc = True
+                    break
+                path_q = nxt
+            used_fallback = False
+            if not raw_rows:
+                # Fallback for offline stubs that only route `activity_type=push` queries
+                used_fallback = True
+                path_q = f"/repos/{name}/activity?activity_type=push&ref={old_short}&direction=asc&per_page=100"
+                for page_idx in range(MAX_ACTIVITY_PAGES):
+                    res = api(path_q, headers=True)
+                    body, hdrs = res if (isinstance(res, tuple) and len(res) == 2) else (res, {})
+                    if body is None or not isinstance(body, list):
+                        if page_idx > 0:
+                            trunc = True
+                        break
+                    raw_rows.extend(body)
+                    if body and body[-1].get("timestamp") and ts(body[-1]["timestamp"]) > max_cre_ts:
+                        break
+                    nxt = _next_link_path(hdrs)
+                    if not nxt:
+                        break
+                    if page_idx + 1 >= MAX_ACTIVITY_PAGES:
+                        trunc = True
+                        break
+                    path_q = nxt
+            all_ref_rows = [
+                row for row in raw_rows
+                if isinstance(row, dict) and row.get("ref") == old_ref and row.get("timestamp")
             ]
-            # Fallback for offline stubs that only route `activity_type=push` queries
-            if not old_evs:
-                prows, _ = _paginate_activity(
-                    f"/repos/{name}/activity?activity_type=push&ref={old_short}&direction=desc&per_page=100",
-                    max_pages=2,
-                )
-                old_evs = [
-                    row for row in (prows or ())
-                    if isinstance(row, dict)
-                    and row.get("ref") == old_ref
-                    and row.get("activity_type") in ("push", "pr_merge", "merge_queue_merge", "force_push")
-                    and row.get("after")
-                    and row.get("timestamp")
-                ]
+            all_ref_rows.sort(key=lambda e: (e["timestamp"], e.get("id", 0)))
+            old_evs = [
+                row for row in all_ref_rows
+                if row.get("activity_type") in ("push", "pr_merge", "merge_queue_merge", "force_push")
+                and row.get("after")
+            ]
             if old_evs:
-                old_evs.sort(key=lambda e: (e["timestamp"], e.get("id", 0)))
+                first_logged_ev = all_ref_rows[0]
                 prior_ref_events[old_ref] = old_evs
+                prior_ref_meta[old_ref] = {
+                    "truncated": trunc,
+                    "first_event": first_logged_ev,
+                    "used_push_fallback": used_fallback,
+                }
                 for e in old_evs:
                     for field in ("before", "after"):
                         s = e.get(field)
@@ -2255,16 +2286,18 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         return set()
 
     def _prior_ref_redelivery(tip, when, ancestors, local_graph):
-        """Open item 10: when the default branch is created (e.g. rename from `master` or `9.x`),
-        evaluate deliveries on the replaced prior ref(s) at their own server timestamps.
-        - Commits observed on the prior ref (and their ancestors) before `when` take those
-          earlier server observation times, so honest renames whose tip was pushed directly
-          after the last PR/release clear B7.
-        - Each prior-ref delivery gets the same staleness test at its own timestamp, so a
-          forger who pushes backdated history to `master` and immediately renames to `main`
-          is still caught (returns `stale_old_hit` -> UNSUPPORTED).
-        - Only commits reachable from a prior-ref observation are covered; any new history
-          first introduced at the `main` creation (e.g. N17c) remains unchecked and caught."""
+        """Open item 10 + Round 9 fix: when the default branch is created (e.g. rename from
+        `master` or `9.x`), evaluate deliveries on the replaced prior ref(s) read OLDEST-FIRST.
+        - Require that the old ref's last logged pre-creation `after` is the created tip or one
+          of its ancestors (Round 9 #2).
+        - Grant pre-log presence ONLY from the `before` of the ref's genuinely first logged event
+          from the `direction=asc` read (and only if that event is not a `branch_creation` and
+          the repo predates ACTIVITY_LOG_START).
+        - Walk all read deliveries chronologically up to `when` and apply the same staleness test
+          at their own server times (catching a forger who pushes backdated history to `master`
+          and immediately renames to `main`, even if buried under 200 fresh pushes!).
+        - If the asc read was truncated before `when`, the unread middle receives NO coverage:
+          commits only reachable after the last read event stay subject to B7 at `when`."""
         if not prior_ref_events:
             return set(), None, None
         covered = set()
@@ -2273,8 +2306,14 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         matched_records = []
         for old_ref, evs in prior_ref_events.items():
             old_short = old_ref[len("refs/heads/"):]
+            meta_ref = prior_ref_meta.get(old_ref) or {}
             rel_evs = [e for e in evs if ts(e["timestamp"]) <= when]
             if not rel_evs:
+                continue
+            # Round 9 #2: require that the old ref's last logged state before creation is
+            # the created tip or one of its ancestors.
+            last_after = rel_evs[-1].get("after")
+            if not last_after or last_after not in ancestors or last_after not in local_graph:
                 continue
             old_obs = {}
             for e in rel_evs:
@@ -2296,8 +2335,22 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                         witnesses.append((s, ev_t, e))
             if not witnesses:
                 continue
-            # Evaluate every prior-ref delivery in chronological order at its own timestamp
-            old_prior = set()
+            # Pre-log presence comes ONLY from `before` of the ref's genuinely FIRST logged event
+            # (entry 0 of the oldest-first `direction=asc` read) on a pre-2023-03-07 repo.
+            pre_log_present = set()
+            first_ev = meta_ref.get("first_event")
+            if (
+                created is not None
+                and created < ACTIVITY_LOG_START
+                and first_ev
+                and first_ev.get("activity_type") != "branch_creation"
+                and ts(first_ev["timestamp"]) <= when
+            ):
+                eb = first_ev.get("before")
+                if eb and eb != zero and eb in local_graph:
+                    pre_log_present = _reachable(local_graph, eb)
+            # Evaluate every read prior-ref delivery chronologically at its own timestamp
+            old_prior = set(pre_log_present)
             old_stale = set()
             for e in rel_evs:
                 ev_t = ts(e["timestamp"])
@@ -2335,16 +2388,12 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                     f"claiming committer date {day(c_date)} (at least {lag:,.0f} days earlier)"
                 )
             stale_shas = {x[1] for x in old_stale}
+            # Only commits reachable from a read witness (up to the truncation boundary) can be
+            # covered; anything in an unread truncated tail after rel_evs[-1] is NOT in witnesses
+            # and stays subject to B7 at the creation time.
             ref_covered = set()
             for wsha, wt, we in witnesses:
                 ref_covered.update(_reachable(local_graph, wsha, ref_covered))
-            # Commits already in `before` of the earliest logged event on a pre-2023-03-07 repo
-            # predate /activity logging and were already on the old ref before logging began.
-            pre_log_present = set()
-            if created is not None and created < ACTIVITY_LOG_START:
-                eb = rel_evs[0].get("before")
-                if eb and eb != zero and eb in local_graph:
-                    pre_log_present = _reachable(local_graph, eb)
             valid_covered = set()
             for s in ref_covered:
                 if s in stale_shas:
@@ -2355,6 +2404,11 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                 ob_t = min(old_bounds.get(s, when), observed.get(s, when))
                 if ob_t - local_graph[s][0] <= STALE_ARRIVAL_DAYS * DAY:
                     valid_covered.add(s)
+            if meta_ref.get("truncated"):
+                no_data.append(
+                    f"prior ref {old_short} activity log truncated after {day(ts(rel_evs[-1]['timestamp']))}: "
+                    f"unread deliveries before {branch} creation on {day(when)} receive no coverage"
+                )
             if valid_covered:
                 covered.update(valid_covered)
                 wsha, wt, we = max(witnesses, key=lambda x: x[1])
