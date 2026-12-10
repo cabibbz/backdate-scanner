@@ -1,6 +1,6 @@
 """E2: Middle-commit content blind spot disables all Class C content checks with zero scrubbing
 (Hermes, 2026-12-10). Run from the project root:
-    python -B hermes_probe/e2_middle_commit_content_check.py
+    python -B claude_probe/e2_middle_commit_content_check.py
 Exits 0 when the scanner catches the backdated middle commit and keeps honest controls clean;
 exits 1 while fooled.
 

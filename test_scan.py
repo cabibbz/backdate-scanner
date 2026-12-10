@@ -30,6 +30,103 @@ if not os.environ.get("GH_TOKEN"):
 import scan
 
 
+class Round15Tests(unittest.TestCase):
+    # Load the existing offline regressions from either fixture directory, including after review.
+    def probe(self, stem, case, flag):
+        import importlib.util
+        from pathlib import Path
+        root = Path(__file__).resolve().parent
+        path = next(path for folder in ("hermes_probe", "claude_probe")
+                    if (path := root / folder / (stem + ".py")).is_file())
+        spec = importlib.util.spec_from_file_location(stem, path)
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        fixture.scan = scan
+        return getattr(fixture, case)(flag)
+
+    def check_pair(self, stem, case, code):
+        forged = self.probe(stem, case, True)
+        honest = self.probe(stem, case, False)
+        self.assertFalse(honest["contradictions"], honest)
+        self.assertTrue(any(c.startswith(code) for c in forged["contradictions"]), forged)
+
+    def test_middle_commit_content(self):
+        self.check_pair("e2_middle_commit_content_check", "run_case", "C8")
+
+    def test_empty_tree_parent(self):
+        self.check_pair("e5_rewrite_pairing_bypasses_check", "case_e5a_pre_empty_commit", "B1-NORM")
+
+    def test_moved_project_and_honest_restoration(self):
+        case = "case_e5b_git_mv"
+        old_date = self.probe("e5_rewrite_pairing_bypasses_check", case, True)
+        same_date = self.probe("e5_rewrite_pairing_bypasses_check", case, False)
+        self.assertFalse(same_date["contradictions"])
+        self.assertFalse(old_date["contradictions"])  # An honest import of a pre-existing root has the same observations.
+        self.assertTrue(any("relocation" in note for note in old_date["notes"]))
+        self.assertFalse(any("relocation" in note for note in same_date["notes"]))
+
+    def test_deep_exact_twin(self):
+        self.check_pair("e5_rewrite_pairing_bypasses_check", "case_e5c_100_commit_padding", "B1 ")
+
+    def test_competing_dangling_tips(self):
+        self.check_pair("e5_rewrite_pairing_bypasses_check", "case_e5d_dangling_eviction", "B3 ")
+
+    def test_relocation_excludes_boilerplate_vendor_and_empty_blobs(self):
+        empty = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        for files, prefix in [
+            ({("LICENSE", "x"), ("__init__.py", empty), ("vendor/app.py", "y")}, "src/"),
+            ({("app.py", "x"), ("core.py", "y")}, "third_party/pkg/"),
+            ({("app.py", "x"), ("copy.py", "x")}, "src/"),
+        ]:
+            self.assertFalse(scan._relocated_project(files, {(prefix + p, h) for p, h in files}))
+
+    def test_relocation_independent_content_evidence(self):
+        # The historical moved tip is no longer HEAD. Its blob is either a dated
+        # citation or plain text. All rewrite, path and date metadata are identical.
+        native = scan.scan
+        def run(body):
+            def historic(name, **kwargs):
+                raw = scan.api
+                def projected(path, headers=False, token=None):
+                    value, hdr = raw(path, headers=True)
+                    if "/commits?per_page=100" in path:
+                        c = _commit("7" * 40, "2026-12-09T12:00:00Z", tree="t_head", msg="New head")
+                        value = [c]
+                    elif "/git/trees/" in path and isinstance(value, dict) and "tree" in value:
+                        value = dict(value, tree=[dict(e, path=e["path"].replace("app.py", "paper.md"))
+                                                  for e in value["tree"]])
+                    elif path.endswith("/git/blobs/b_app_unique"):
+                        value = {"content": base64.b64encode(body).decode()}
+                    return (value, hdr) if headers else value
+                with patch.object(scan, "api", projected):
+                    return native(name, **kwargs)
+            with patch.object(scan, "scan", historic):
+                return self.probe("e5_rewrite_pairing_bypasses_check", "case_e5b_git_mv", True)
+        self.assertFalse(run(b"# Project documentation")["contradictions"])
+        self.assertTrue(any(p.startswith("C12") for p in run(b"See arXiv:2402.18085")["contradictions"]))
+
+    def test_unrelated_empty_roots_do_not_pair(self):
+        tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        old = _commit("a" * 40, "2026-01-01T00:00:00Z", tree=tree, msg="Initial commit")
+        new = _commit("b" * 40, "2018-01-01T00:00:00Z", tree=tree, msg="Initial commit")
+        def api(path):
+            if "sha=" + old["sha"] in path:
+                return [old]
+            if "sha=" + new["sha"] in path:
+                return [new]
+            return {}
+        with patch.object(scan, "api", api):
+            result = scan.pair_rewrite("o/r", old["sha"], new["sha"], "refs/heads/main", "2026-02-01T00:00:00Z")
+            self.assertFalse(result["back_comm"] or result["back_auth"])
+
+    def test_compare_requires_no_common_ancestor_response(self):
+        for msg, expected in [("Not Found", "unknown"), ("No common ancestor between a and b.", "orphan")]:
+            error = scan.urllib.error.HTTPError("https://api.github.com/repos/o/r/compare/a...b", 404,
+                                                "Not Found", {}, io.BytesIO(json.dumps({"message": msg}).encode()))
+            with patch.object(scan.urllib.request, "urlopen", side_effect=error):
+                self.assertEqual(scan.compare_ancestry("o/r", "a", "b"), expected)
+
+
 class ContentSelectionTests(unittest.TestCase):
     def check(self, files, **options):
         entries, contents, reads = [], {}, []
@@ -1770,6 +1867,7 @@ if __name__ == "__main__":
     args, rest = ap.parse_known_args()
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(Round15Tests))
     suite.addTests(loader.loadTestsFromTestCase(ContentSelectionTests))
     suite.addTests(loader.loadTestsFromTestCase(UnitTests))
     suite.addTests(loader.loadTestsFromTestCase(CodexRound5Tests))

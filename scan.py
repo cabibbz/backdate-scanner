@@ -14,6 +14,7 @@ import hashlib
 import heapq
 import http.client
 import json
+import itertools
 import os
 import re
 import shutil
@@ -106,6 +107,7 @@ MAX_FORCE_PUSHES = 25          # force-pushes examined per repo (oldest default-
 MAX_ACTIVITY_PAGES = 5         # cursor-pagination cap per /activity query (up to 500 events)
 MAX_BRANCH_SWAPS = 15          # branch_deletion -> branch_creation pairs examined
 MAX_DANGLING_TIPS = 15         # global OLD_POOL tips compared against live tips (closes N3, N4, N5)
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 PAIR_DEPTH = 100               # commits walked back per tip (1 API call at per_page=100)
 MAX_EXTRA_BRANCHES = 10        # non-default branches sampled
 # Per-tree distinct blob budgets. Independent quotas protect the smaller classes.
@@ -171,7 +173,13 @@ def api_status(path, headers=False, token=None):
     except urllib.error.HTTPError as e:
         if e.headers.get("X-RateLimit-Remaining") == "0":
             raise SystemExit("rate limit exhausted")
-        return (e.code, None, e.headers) if headers else (e.code, None)
+        body = None
+        if e.code == 404:
+            try:
+                body = json.loads(e.read(65536))
+            except (ValueError, OSError):
+                pass
+        return (e.code, body, e.headers) if headers else (e.code, body)
     except Exception:
         return (None, None, None) if headers else (None, None)
 
@@ -195,7 +203,7 @@ def compare_ancestry(name, base_sha, head_sha):
     code, body = api_status(f"/repos/{name}/compare/{base_sha}...{head_sha}")
     if code == 200 and isinstance(body, dict) and "status" in body:
         return body["status"]
-    if code == 404:
+    if code == 404 and isinstance(body, dict) and str(body.get("message", "")).lower().startswith("no common ancestor"):
         return "orphan"
     return "unknown"
 
@@ -874,11 +882,24 @@ def _norm_blob_hash(text_bytes):
     return hashlib.sha256(normalized).hexdigest() if normalized else None
 
 
-def _normalized_blob_overlap(name, old_tree_sha, new_tree_sha):
+def _normalized_blob_overlap(name, old_tree_sha, new_tree_sha, *, complete=False):
     """Compare non-boilerplate files sharing identical paths across two trees using whitespace-normalized hashes.
     Returns (matched_count, compared_count, total_old_files)."""
-    old_blobs = [e for e in _tree_blobs(name, old_tree_sha) if not _is_boilerplate_path(e["path"])]
-    new_blobs = [e for e in _tree_blobs(name, new_tree_sha) if not _is_boilerplate_path(e["path"])]
+    def files(tree):
+        if complete:
+            data = api(f"/repos/{name}/git/trees/{tree}?recursive=1")
+            if not isinstance(data, dict) or data.get("truncated") or not isinstance(data.get("tree"), list):
+                return []
+            entries = [e for e in data["tree"] if e.get("type") == "blob"]
+        else:
+            entries = _tree_blobs(name, tree)
+        return [e for e in entries if not _is_boilerplate_path(e["path"])]
+
+    old_blobs, new_blobs = files(old_tree_sha), files(new_tree_sha)
+    if complete:
+        substantive = {e["sha"] for e in old_blobs if e.get("size", 0) >= 16 and _project_file(e["path"], e["sha"])}
+        if len(substantive) < 2 or len(old_blobs) != len(new_blobs) or len(old_blobs) > NORM_BLOB_MAX_FILES:
+            return 0, 0, len(old_blobs)
     if not old_blobs or not new_blobs:
         return 0, 0, len(old_blobs)
     new_by_path = {e["path"]: e for e in new_blobs}
@@ -1254,7 +1275,7 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
         live_shas.add(c["sha"])
         tree_sha = ((c.get("commit") or {}).get("tree") or {}).get("sha")
         msg = (c.get("commit") or {}).get("message")
-        if tree_sha and msg is not None:
+        if tree_sha and tree_sha != EMPTY_TREE_SHA and msg is not None:
             live_by_key.setdefault((tree_sha, msg), []).append(c)
 
     # Deduplicate candidate dangling `before` SHAs, skipping ones already checked or still reachable
@@ -1319,6 +1340,12 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
                     is_direct_transition=False,
                     old_was_replaced_before_new=old_before_nc, same_ref_ev_ts=ev_t, existed_by=bounds,
                 )
+                if direction == "forward" and len(old_list) >= 30:
+                    ancestry = compare_ancestry(name, nc["sha"], bsha)
+                    if ancestry in ("identical", "ahead"):
+                        continue
+                    if ancestry not in ("diverged", "behind", "orphan"):
+                        direction = "unknown"
                 if direction == "exempt":
                     continue
                 if direction == "forward":
@@ -1360,6 +1387,12 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
         # 2. Orphan whitespace-normalized blob check against current older commits (catches N4 + N6 combined!)
         old_tip = old_list[0]
         _, old_cd, _ = commit_dates(old_tip)
+        parent = None
+        if old_tip["commit"]["tree"]["sha"] == EMPTY_TREE_SHA:
+            parent = _empty_tree_parent(name, old_list)
+            if parent and parent["sha"] not in live_shas:
+                old_tip = parent
+                old_cd = commit_dates(parent)[1]
         # Filter all live commits, oldest (most backdated) first; live_commits[:20] took the NEWEST 20, which a
         # forger fills with fresh padding (same pattern as claude_probe/n6_padding_check.py).
         older_live = sorted(
@@ -1382,13 +1415,16 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
             )
             if direction == "exempt":
                 continue
-            m_cnt, c_cnt, tot_old = _normalized_blob_overlap(name, old_tip["commit"]["tree"]["sha"], nc["commit"]["tree"]["sha"])
+            m_cnt, c_cnt, tot_old = _normalized_blob_overlap(
+                name, old_tip["commit"]["tree"]["sha"], nc["commit"]["tree"]["sha"], complete=parent is not None)
+            if parent is not None and (c_cnt < 2 or c_cnt != tot_old):
+                continue
             if c_cnt >= 1 and m_cnt == c_cnt and (c_cnt / max(1, tot_old)) >= BLOB_OVERLAP_RATIO:
                 shift = ts(nc["commit"]["committer"]["date"]) - old_cd
                 if direction == "forward":
                     local_proofs.append(
                         f"B3-NORM dangling tip {bsha[:10]} (from {kind_lbl} on {ref_short} {ev_day}) is an orphan rewrite "
-                        f"matching {m_cnt}/{c_cnt} whitespace-normalized file(s) in current commit {nc['sha'][:10]} dated {-shift/DAY:,.0f} days earlier"
+                        f"matching {m_cnt}/{c_cnt} whitespace-normalized file(s) from {old_tip['sha'][:10]} in current commit {nc['sha'][:10]} dated {-shift/DAY:,.0f} days earlier"
                     )
                 else:
                     local_notes.append(
@@ -1406,7 +1442,76 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
     return proofs, notes
 
 
-def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push", earliest_seen=None, earliest_present=None):
+def _empty_tree_parent(name, old):
+    """A deletion snapshot has no content to compare. Follow only its recorded single parent."""
+    tip = old[0]
+    parents = tip.get("parents", [])
+    if len(parents) != 1:
+        return None
+    parent = next((c for c in old if c["sha"] == parents[0]["sha"]), None)
+    if parent is None:
+        return None
+    tree = tip["commit"]["tree"]["sha"]
+    if tree != EMPTY_TREE_SHA:
+        listing = api(f"/repos/{name}/git/trees/{tree}?recursive=1")
+        if not isinstance(listing, dict) or listing.get("tree") != [] or listing.get("truncated"):
+            return None
+    return parent
+
+
+def _project_file(path, oid):
+    vendor_dirs = {"vendor", "vendors", "vendored", "third_party", "third-party", "node_modules", "external"}
+    return (not _is_boilerplate_path(path) and os.path.basename(path).lower() != "__init__.py"
+            and oid != "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+            and not any(part.lower() in vendor_dirs for part in path.split("/")))
+
+
+def _relocated_project(old_files, new_files):
+    """Exact relative paths and blobs under one added directory prefix. A lead about content identity."""
+    if len(old_files) != len(new_files) or len({oid for _, oid in old_files}) < 2:
+        return False
+    path, oid = min(old_files)
+    for new_path, new_oid in new_files:
+        if new_oid != oid or not new_path.endswith("/" + path):
+            continue
+        prefix = new_path[:-len(path)]
+        if {(prefix + p, h) for p, h in old_files} == new_files:
+            return len({h for p, h in new_files if _project_file(p, h)}) >= 2
+    return False
+
+
+def _deep_exact_candidates(name, new, sample, old):
+    """Admit an exact twin beyond page one only if it belongs to this event's after tip."""
+    if len(new) < PAIR_DEPTH:
+        return []
+    key = lambda c: (c["commit"]["tree"]["sha"], c["commit"]["message"])
+    old_keys = {key(c) for c in old if c["commit"]["tree"]["sha"] != EMPTY_TREE_SHA}
+    if not old_keys:
+        return []
+    old_members = {c["sha"] for c in old} | {p["sha"] for c in old for p in c.get("parents", [])}
+    by_sha = {c["sha"]: c for c in sample}
+    by_sha.update((c["sha"], c) for c in new)
+    parents = {sha: (None, [p["sha"] for p in c.get("parents", [])]) for sha, c in by_sha.items()}
+    reachable = _reachable(parents, new[0]["sha"], stop=old_members)
+    new_shas = {c["sha"] for c in new}
+    extra = {c["sha"]: c for c in sample
+             if c["sha"] not in new_shas and c["sha"] in reachable and key(c) in old_keys}
+    if reachable - by_sha.keys():
+        # History outside the connected sample. Read the next and last pages pinned to
+        # THIS event tip. Never borrow a same-looking commit from another branch.
+        path = f"/repos/{name}/commits?sha={new[0]['sha']}&per_page={PAIR_DEPTH}&page="
+        page, headers = api(path + "2", headers=True)
+        pages = list(page or [])
+        last = re.search(r'[?&]page=(\d+)>; rel="last"', (headers or {}).get("Link", ""))
+        if last and int(last[1]) > 2:
+            pages.extend(api(path + last[1]) or [])
+        for c in pages:
+            if c["sha"] not in old_members and c["sha"] not in new_shas and key(c) in old_keys:
+                extra[c["sha"]] = c
+    return list(extra.values())
+
+
+def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push", earliest_seen=None, earliest_present=None, default_sample=()):
     """Compare old tip (before_sha) and new tip (after_sha) up to PAIR_DEPTH=100 commits.
     Checks BOTH committer and author dates (Bypass 2), deeper depth (Bypass 7),
     and falls back to blob-set overlap when tree/message were perturbed (Bypass 3).
@@ -1419,18 +1524,21 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
     if not old or not new:
         return {"readable": False}
 
-    bounds = _ancestor_bounds(old + new, earliest_present, earliest_seen)
-    c17_proofs = _check_future_vs_server(old + new, bounds)
-    new_shas = {n["sha"] for n in new}
     key = lambda c: (c["commit"]["tree"]["sha"], c["commit"]["message"])
-    olds = {key(c): c for c in old if c["sha"] not in new_shas}
+    deep = _deep_exact_candidates(name, new, default_sample, old)
+    deep_shas = {c["sha"] for c in deep}
+    exact_new = new + deep
+    bounds = _ancestor_bounds(old + exact_new, earliest_present, earliest_seen)
+    c17_proofs = _check_future_vs_server(old + new, bounds)
+    new_shas = {n["sha"] for n in exact_new}
+    olds = {key(c): c for c in old if c["sha"] not in new_shas and c["commit"]["tree"]["sha"] != EMPTY_TREE_SHA}
 
     comm_shifts, auth_shifts = [], []
     unk_comm, unk_auth = [], []
     ev_t = ts(event_time)
     preserved = _preserved_copies(old, new)
     old_sha_set = {c["sha"] for c in old}
-    for n in new:
+    for n in exact_new:
         # A commit already in the replaced history was not introduced by this rewrite: a reset to a
         # commit's own parent is not a backward redating (Codex round 3 #3, identical CI checkpoints).
         # Identical SHAs only: the metadata-based preserved-copy set must not shield an exact twin,
@@ -1450,6 +1558,13 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
             )
             if direction == "exempt":
                 continue
+            if direction == "forward" and n["sha"] in deep_shas:
+                # The putative original must actually have been removed by this event.
+                original = compare_ancestry(name, o["sha"], after_sha)
+                if original in ("ahead", "identical"):
+                    continue
+                if original not in ("diverged", "behind", "orphan"):
+                    direction = "unknown"
             if direction == "forward" and len(old) >= PAIR_DEPTH:
                 # The candidate may be an ancestor outside our sampled page.
                 ancestry = compare_ancestry(name, n["sha"], before_sha)
@@ -1485,6 +1600,8 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
             f"B1-DIR {ref.split('/')[-1]} ({kind} {event_time[:10]}): {cnt} commit(s) with identical tree & message differ by {shift_d:,.0f} days: "
             f"rewrite, direction unknown (target SHA already arrived earlier on GitHub, old SHA arrival unlogged)"
         )
+    relocated = None
+    content_before = before_sha
     if not back_comm and not back_auth and before_sha not in new_shas:
         old_tip = old[0]
         _, old_cd, _ = commit_dates(old_tip)
@@ -1494,19 +1611,29 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
         # Filter the WHOLE new history first, then take the oldest (most backdated): taking new[:15] let a
         # forger push the perturbed commit out of view with 15 fresh commits on top
         # (claude_probe/n6_padding_check.py). Fresh padding is dated after the old tip, so it never qualifies.
-        older_cands = [
-            n for n in new
-            if n["sha"] not in old_shas and (ts(n["commit"]["committer"]["date"]) - old_cd < -DAY)
-            and n["sha"] not in preserved
-            and blob_direction(n) != "exempt"
-        ]
-        older_cands.sort(key=lambda n: ts(n["commit"]["committer"]["date"]))
+        def older_candidates():
+            return sorted((n for n in new if n["sha"] not in old_shas and n["sha"] not in preserved
+                           and ts(n["commit"]["committer"]["date"]) < old_cd - DAY
+                           and blob_direction(n) != "exempt"),
+                          key=lambda n: ts(n["commit"]["committer"]["date"]))
+
+        older_cands = older_candidates()
         if older_cands:
             old_blobs = _blob_set(name, old_tip["commit"]["tree"]["sha"], exclude_boilerplate=True)
+            parent = None if old_blobs else _empty_tree_parent(name, old)
+            if parent is not None and parent["sha"] not in new_shas:
+                old_tip = parent
+                old_cd = commit_dates(parent)[1]
+                content_before = parent["sha"]
+                older_cands = older_candidates()
             if len(old_blobs) >= BLOB_OVERLAP_MIN_FILES:
                 for nc in older_cands[:8]:
                     nb = _blob_set(name, nc["commit"]["tree"]["sha"], exclude_boilerplate=True)
                     overlap = old_blobs & nb
+                    if (not overlap and relocated is None and _relocated_project(old_blobs, nb)
+                            and ts(nc["commit"]["committer"]["date"]) < old_cd - 30 * DAY
+                            and compare_ancestry(name, nc["sha"], before_sha) == "orphan"):
+                        relocated = nc
                     if len(overlap) >= BLOB_OVERLAP_MIN_FILES and (len(overlap) / len(old_blobs)) >= BLOB_OVERLAP_RATIO:
                         nc_cd = ts(nc["commit"]["committer"]["date"])
                         shift = nc_cd - old_cd
@@ -1533,8 +1660,10 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
                     if compare_ancestry(name, nc["sha"], before_sha) != "orphan":
                         continue
                     m_cnt, c_cnt, tot_old = _normalized_blob_overlap(
-                        name, old_tip["commit"]["tree"]["sha"], nc["commit"]["tree"]["sha"]
+                        name, old_tip["commit"]["tree"]["sha"], nc["commit"]["tree"]["sha"], complete=parent is not None
                     )
+                    if parent is not None and (c_cnt < 2 or c_cnt != tot_old):
+                        continue
                     if c_cnt >= 1 and m_cnt == c_cnt and (c_cnt / max(1, tot_old)) >= BLOB_OVERLAP_RATIO:
                         if blob_direction(nc) == "unknown":
                             dir_unknown_notes.append(
@@ -1575,6 +1704,8 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
         "back_auth": back_auth,
         "blob_back": blob_back,
         "norm_back": norm_back,
+        "content_before": content_before,
+        "relocated": relocated,
         "c17_proofs": c17_proofs,
         "dir_unknown_notes": dir_unknown_notes,
         "tip_age": max(tip_age, oldest_intro_age),
@@ -2857,6 +2988,34 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
     return None, best_cap()
 
 
+def _content_targets(head, oldest, sample):
+    """Keep the endpoints and inspect up to two interior snapshots at their own dates."""
+    targets = [head]
+    if oldest["sha"] != head["sha"] and oldest["commit"].get("tree"):
+        targets.append(oldest)
+    dated = {c["sha"]: max(commit_dates(c)[:2]) for c in sample if c["commit"].get("tree")}
+    lag = {}
+    for child in sample:
+        for parent in child.get("parents", []):
+            oid = parent["sha"]
+            if oid in dated and child["sha"] in dated:
+                lag[oid] = max(lag.get(oid, 0), dated[child["sha"]] - dated[oid])
+    checked = {c["commit"]["tree"]["sha"]: dated[c["sha"]] for c in targets}
+    # Prefer the earlier side of the largest observed parent-to-child date gap.
+    # For identical trees the earliest conservative claim subsumes all later checks.
+    candidates = sorted((c for c in sample if c["sha"] in dated),
+                        key=lambda c: (-lag.get(c["sha"], 0), dated[c["sha"]], c["sha"]))
+    endpoint_count = len(targets)
+    for c in candidates:
+        tree = c["commit"]["tree"]["sha"]
+        if dated[c["sha"]] < checked.get(tree, float("inf")):
+            targets.append(c)
+            checked[tree] = dated[c["sha"]]
+            if len(targets) == endpoint_count + 2:
+                break
+    return targets
+
+
 def scan(name, check_external=True, use_clone=False):
     out = {"repo": name, "contradictions": [], "notes": [], "no_data": []}
     repo = api(f"/repos/{name}")
@@ -2988,7 +3147,8 @@ def scan(name, check_external=True, use_clone=False):
     with ThreadPoolExecutor(6) as pool:
         res = [
             r for r in pool.map(
-                lambda j: pair_rewrite(name, *j, earliest_seen=earliest_seen, earliest_present=earliest_present),
+                lambda j: pair_rewrite(name, *j, earliest_seen=earliest_seen, earliest_present=earliest_present,
+                                       default_sample=newest + oldest),
                 rewrite_jobs,
             ) if r["readable"]
         ]
@@ -3002,7 +3162,12 @@ def scan(name, check_external=True, use_clone=False):
             f"{len(skipped)} newer force-pushes not examined ({sk_def} on the default branch, {len(skipped) - sk_def} on other refs)"
         )
 
+    relocated_targets = []
     for r in res:
+        if r.get("relocated"):
+            moved = r["relocated"]
+            relocated_targets.append(moved)
+            out["notes"].append(f"directory relocation: {r['before'][:10]} and {moved['sha'][:10]} share relocated project content; original date unresolved")
         tag = "B1" if r["kind"] == "force_push" else "B2"
         verb = "force-pushed" if r["kind"] == "force_push" else "deleted & recreated"
         ref_short = r["ref"].split("/")[-1]
@@ -3033,7 +3198,7 @@ def scan(name, check_external=True, use_clone=False):
         elif r.get("norm_back"):
             shift, m_cnt, c_cnt, nsha = r["norm_back"][0]
             out["contradictions"].append(
-                f"{tag}-NORM {ref_short} {verb} {r['time'][:10]}: orphan rewrite (no common ancestor) — old tip {r['before'][:10]} matches {m_cnt}/{c_cnt} whitespace-normalized file(s) in new commit {nsha[:10]} dated {-shift/DAY:,.0f} days earlier"
+                f"{tag}-NORM {ref_short} {verb} {r['time'][:10]}: orphan rewrite (no common ancestor) — old commit {r['content_before'][:10]} matches {m_cnt}/{c_cnt} whitespace-normalized file(s) in new commit {nsha[:10]} dated {-shift/DAY:,.0f} days earlier"
             )
         elif r["stale"]:
             out["notes"].append(
@@ -3043,14 +3208,25 @@ def scan(name, check_external=True, use_clone=False):
     # ---- Roadmap #1: Global dangling-commit pool (OLD_POOL vs NEW_POOL) ----
     # Pairs historical replaced/deleted `before` SHAs across all refs (including cross-ref
     # deletions, multi-step empty-commit laundering, and default-branch floods) against current live commits.
-    # Prioritize: (1) cross-ref branch deletions (not paired by same-ref swaps),
-    # (2) oldest raw default-branch force-push befores, (3) any overflow force-pushes.
     same_ref_del_befores = {j[0] for j in swap_pairs}
     cross_ref_dels = [d for d in dels if d.get("before") not in same_ref_del_befores]
-    dangling_pool = list(cross_ref_dels) + list(act_meta.get("raw_def_befores") or []) + list(fps[MAX_FORCE_PUSHES:])
+    # Reserve turns for both sources after filtering reachable SHAs and duplicates.
+    reachable_sample = {c["sha"] for c in newest + oldest}
+    raw_default = act_meta.get("raw_def_befores") or []
+    def eligible_events(events):
+        seen = set(reachable_sample)
+        for event in events:
+            oid = event.get("before")
+            if oid and oid != "0" * 40 and oid not in seen:
+                seen.add(oid)
+                yield event
+
+    dangling_pool = [e for pair in itertools.zip_longest(eligible_events(raw_default), eligible_events(cross_ref_dels))
+                     for e in pair if e is not None]
+    dangling_pool.extend(fps[MAX_FORCE_PUSHES:])
     if not out["contradictions"] and dangling_pool:
         b3_proofs, b3_notes = scan_dangling_pool(
-            name, dangling_pool, newest, existing_shas=set(),
+            name, dangling_pool, newest, existing_shas=reachable_sample,
             earliest_seen=earliest_seen, earliest_present=earliest_present,
         )
         out["contradictions"].extend(b3_proofs)
@@ -3074,11 +3250,13 @@ def scan(name, check_external=True, use_clone=False):
     # ---- Roadmap #4: Audit user GPG/SSH signing key upload dates on verified non-GitHub commits ----
     out["notes"].extend(audit_user_signing_keys(sample))
 
-    # ---- Class C content/dependency/syntax checks on newest[0] and oldest commit (catches clean-push backdating!)
-    content_targets = [newest[0]]
     oldest_commit = min(sample, key=lambda c: commit_dates(c)[2])
-    if oldest_commit["sha"] != newest[0]["sha"] and oldest_commit["commit"].get("tree"):
-        content_targets.append(oldest_commit)
+    content_targets = _content_targets(newest[0], oldest_commit, sample)
+    # A historical relocated snapshot can carry independent format evidence of its own.
+    if relocated_targets:
+        moved = min(relocated_targets, key=lambda c: max(commit_dates(c)[:2]))
+        if all(c["sha"] != moved["sha"] for c in content_targets):
+            content_targets.append(moved)
     content_cache = {}
     for target in content_targets:
         c_hits, c_notes = check_content_epochs(name, target, check_external=check_external,

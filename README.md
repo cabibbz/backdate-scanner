@@ -11,8 +11,8 @@ Git commit dates are written by whoever makes the commit, so any date can be fak
 
 ## Status (2026-12-10)
 
-- `scan.py` sha256 prefix `5ad99a8d309c`.
-- `test_scan.py`: 72 tests (64 offline, 8 live). All 72 pass.
+- `scan.py` sha256 prefix `8049e0b7f622`.
+- `test_scan.py`: 81 tests (73 offline, 8 live). All 81 pass.
   - The offline suite (`python test_scan.py --unit-only`) also runs every script in `claude_probe/` and requires each one to exit 0.
   - The 8 live tests scan the author's specimen and lab repos, which are private, so the live tests pass only with the author's token.
 - Measured on 118 public repos chosen to be hard for it (Codex rounds 10 to 13): 0 false accusations (0 of 40 on a uniform random control, 0 to 8.81% at 95%).
@@ -31,6 +31,7 @@ Git commit dates are written by whoever makes the commit, so any date can be fak
 - `CODEX_REVIEW.md`: nine rounds of independent review by a Codex agent, with supervisor notes. Its evidence links into `codex_probe/` and the `C:/Users/...` paths point to raw data that is kept local and not published (API dumps about third-party repos and about 1.2 GB of git mirrors).
 - `FORK_PROVENANCE.md`: the fork false-positive class and its fix.
 - `claude_probe/`: runnable attack and false-accusation reproductions. Each exits 0 when the scanner handles its case.
+- `open_probe/`: known evasions still open; each exits 1 until fixed (not run by the suite).
 - `controls/`: false-positive experiments on random public repos, with raw results (900 force-pushes on 15 large repos; 261 force-pushes across 2,097 random repos; weak-signal base rates on 297 random repos).
 - `fixture_snapshot.json`: read-only snapshot of the six lab fixture repos (metadata, `/activity`, commit headers).
 - `run_bypass_lab.py`, `run_novel_lab*.py` and the `*_results.json` files: adversarial lab harnesses and their baseline results.

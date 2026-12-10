@@ -484,3 +484,19 @@ fail on the old code. Replay of the 118 repos: no verdict changed; coverage mani
 Supervisor (Claude): the key was neither reported nor settable, so an over-budget scan could not be reproduced. Added
 `BDSCAN_SAMPLE_KEY` (64 hex) and the key in the `read N of M` `no_data` line. `scan.py` `5ad99a8d309c`; full suite 72/72
 (64 offline, 8 live); decoy probe moved into `claude_probe/`.
+
+## Round 15 (Codex implemented E2 and E5, 2026-12-10)
+
+Codex first checked Hermes's two probes against recorded GitHub responses (all five cases realistic), then fixed:
+E2 (up to two interior content snapshots at their own dates), E5a (follow a deletion snapshot's single parent), E5c
+(exact twins beyond page one, pinned to the event's after tip: page 2 and the last page), E5d (dangling pool alternates
+default-ref force-push tips and cross-ref deletion tips). E5b kept `UNSUPPORTED`: a uniform directory move with identical
+blobs also fits an honest restoration, so the scanner reports the relocation and content-checks the moved snapshot.
+Replay: 118 repos, 551 force pushes, no verdict changed; 32 extra control pairs from `fp_forcepush`/`fp_small`, no new
+proof. Cost +4 API calls per repo median, +43 max. 849 GitHub requests.
+
+Supervisor (Claude): full suite 81/81 (73 offline, 8 live), `scan.py` `8049e0b7f622`. E5a and E5c are fixed as given
+but narrow: a cleanup commit keeping one tiny file instead of an empty tree, and a partial rewrite with 200 padding
+commits that puts the twin on a middle page (page 3 of 4), both still evade (`open_probe/`, verified against a control
+with the twin on page 2, which is caught). Structural follow-up: twin detection from the full git graph (`%T` tree SHAs
+are hex, safe to add to the rev-list stream) and a bounded walk to the last substantive pre-rewrite snapshot.

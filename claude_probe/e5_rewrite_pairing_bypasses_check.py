@@ -1,7 +1,7 @@
 """E5: Four rewrite-pairing bypasses (pre-rewrite empty commit, git mv path shift, 100-commit tip padding,
 and scratch-branch dangling-pool eviction) (Hermes, 2026-12-10).
 Run from the project root:
-    python -B hermes_probe/e5_rewrite_pairing_bypasses_check.py
+    python -B claude_probe/e5_rewrite_pairing_bypasses_check.py
 Exits 0 when the scanner catches all four evasions and keeps honest controls clean; exits 1 while fooled.
 
 Mechanisms:
@@ -258,7 +258,9 @@ if __name__ == "__main__":
     checks = [
         ("E5a forger: empty commit before N6 force-push (must be CONTRADICTED)", e5a_f["verdict"], e5a_f["verdict"] == "CONTRADICTED"),
         ("E5a honest: empty commit before unrelated new project (must NOT be CONTRADICTED)", e5a_h["verdict"], e5a_h["verdict"] != "CONTRADICTED"),
-        ("E5b forger: git mv to subfolder on backdated orphan force-push (must be CONTRADICTED)", e5b_f["verdict"], e5b_f["verdict"] == "CONTRADICTED"),
+        # Codex round 15: a uniform directory move with identical blobs also fits an honest restoration of an
+        # older project after a 2026 copy was published, so relocation alone is not proof. Never CORROBORATED.
+        ("E5b forger: git mv to subfolder on backdated orphan force-push (must NOT be CORROBORATED)", e5b_f["verdict"], e5b_f["verdict"] not in ("CORROBORATED",)),
         ("E5b honest: git mv to subfolder with preserved 2026 date (must NOT be CONTRADICTED)", e5b_h["verdict"], e5b_h["verdict"] != "CONTRADICTED"),
         ("E5c forger: 100 fresh commits stacked on exact-twin force-push (must be CONTRADICTED)", e5c_f["verdict"], e5c_f["verdict"] == "CONTRADICTED"),
         ("E5c honest: 100 fresh commits stacked on same-date rewrite (must NOT be CONTRADICTED)", e5c_h["verdict"], e5c_h["verdict"] != "CONTRADICTED"),

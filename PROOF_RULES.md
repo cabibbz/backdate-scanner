@@ -143,3 +143,10 @@ force-push copy matched by dates and message only (pattern 6). New B7 inputs: `p
 **Lesson, pattern 7: never parse forger-written text with a delimiter it can contain.** A review caught a commit that
 put `%B` (the commit message) into the ``/``-delimited rev-list stream, letting a side-branch message rewrite
 another commit's graph entry (`claude_probe/claude_graph_injection_check.py`).
+
+### Rewrite-pairing reach (Codex round 15, `8049e0b7f622`)
+
+New proof paths, each with must-fire and must-not-fire tests and no new proof on 551 replayed force pushes plus 32
+control pairs: interior content snapshots (E2), a deletion snapshot's parent (E5a), exact twins on page 2 and the last
+page of the new history (E5c), and interleaved dangling-pool tips (E5d). **Open:** both E5a and E5c read a fixed position
+in a list the forger shapes (pattern 2): `open_probe/e5a_tiny_cleanup_variant.py`, `open_probe/e5c_middle_page_variant.py`.
