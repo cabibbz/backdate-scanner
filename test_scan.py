@@ -1080,7 +1080,16 @@ class Round8Tests(unittest.TestCase):
             elif route.startswith("/activity?"):
                 query = scan.urllib.parse.parse_qs(route.split("?")[1])
                 kind = query.get("activity_type", [None])[0]
-                result = [e for e in events if e["activity_type"] == kind] if kind else list(events[:1])
+                ref_q = query.get("ref", [None])[0]
+                if kind:
+                    result = [e for e in events if e["activity_type"] == kind]
+                elif ref_q:
+                    result = list(events)
+                else:
+                    result = list(events[:1])
+                if ref_q:
+                    target_ref = ref_q if ref_q.startswith("refs/") else "refs/heads/" + ref_q
+                    result = [e for e in result if e.get("ref") == target_ref]
             elif route.startswith("/compare/"):
                 base, head = route.rsplit("/",1)[1].split("...")
                 newer, older = ancestors(head), ancestors(base)
@@ -1165,19 +1174,166 @@ class Round8Tests(unittest.TestCase):
         self.assertFalse(any(n.startswith("B7") for n in r["notes"]))
 
     def test_rename_direct_push_after_last_anchor(self):
-        # Supervisor review (Claude): only history under an earlier merged PR or release counts as re-delivered.
-        # A tip pushed straight to master after the last anchor has no earlier server record visible to the
-        # scanner, so the rename still reads as its arrival. Known precision cost (PROOF_RULES open item):
-        # reading the old branch's own logged pushes would recover it. Exempting the whole creation instead
-        # let a forger hide a backdated side branch (claude_probe/side_branch_and_rename_check.py).
+        # Open item 10 (flipped from UNSUPPORTED to CONSISTENT, NOT CONFIRMED):
+        # When the tip pushed directly to the replaced ref (`master`, or non-master like `9.x`)
+        # after the last PR/release is recorded in that ref's own `/activity` log on time,
+        # the rename to `main` clears B7. Without an old-ref delivery record, it still reads
+        # as stale (`UNSUPPORTED`).
         old = self.commit(self.merged, "2016-04-08T06:15:54Z")
         tip = self.commit(self.tip, "2023-10-25T23:15:11Z", self.merged)
         pr = dict(number=34, created_at="2016-03-30T18:43:49Z", merged_at="2016-04-08T06:15:54Z",
                   merge_commit_sha=self.merged)
-        events = [dict(self.creation(self.tip, self.rename), id=16869783960)]
-        r = self.scan_fixture([tip, old], events, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
-        self.assertEqual(r["verdict"], "UNSUPPORTED")
-        self.assertTrue(any(n.startswith("B7") and self.tip[:10] in n for n in r["notes"]), r["notes"])
+        # Case 1: direct push to `master` logged on time (2023-10-25) + rename deletion of `master`
+        events_with_prior = [
+            dict(id=16869783900, activity_type="push", ref="refs/heads/master",
+                 before=self.merged, after=self.tip, timestamp="2023-10-25T23:16:00Z"),
+            dict(self.creation(self.tip, self.rename), id=16869783960),
+            dict(id=16869788608, activity_type="branch_deletion", ref="refs/heads/master",
+                 before=self.tip, after="0" * 40, timestamp="2024-01-31T00:25:35Z"),
+        ]
+        r = self.scan_fixture([tip, old], events_with_prior, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any(n.startswith("B7") for n in r["notes"]), r["notes"])
+
+        # Case 2: non-master replaced ref (`9.x`, like drevops/vortex in Astra round 10)
+        events_9x = [
+            dict(id=16869783901, activity_type="push", ref="refs/heads/9.x",
+                 before=self.merged, after=self.tip, timestamp="2023-10-25T23:16:00Z"),
+            dict(self.creation(self.tip, self.rename), id=16869783960),
+            dict(id=16869788609, activity_type="branch_deletion", ref="refs/heads/9.x",
+                 before=self.tip, after="0" * 40, timestamp="2024-01-31T00:25:35Z"),
+        ]
+        r_9x = self.scan_fixture([tip, old], events_9x, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r_9x["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any(n.startswith("B7") for n in r_9x["notes"]), r_9x["notes"])
+
+        # Case 3: no old-ref record at all -> still UNSUPPORTED (cannot excuse without evidence)
+        events_no_prior = [dict(self.creation(self.tip, self.rename), id=16869783960)]
+        r_no = self.scan_fixture([tip, old], events_no_prior, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r_no["verdict"], "UNSUPPORTED")
+        self.assertTrue(any(n.startswith("B7") and self.tip[:10] in n for n in r_no["notes"]), r_no["notes"])
+
+        # Case 4 (forger): push backdated 2017 history to `master` on rename day and immediately rename
+        # to `main` -> old-ref delivery itself is stale -> must stay UNSUPPORTED!
+        fake_old = self.commit("9" * 40, "2017-02-01T10:00:00Z", self.merged)
+        events_forger = [
+            dict(id=16869783950, activity_type="push", ref="refs/heads/master",
+                 before=self.merged, after=fake_old["sha"], timestamp="2024-01-31T00:24:00Z"),
+            dict(self.creation(fake_old["sha"], self.rename), id=16869783960),
+            dict(id=16869788610, activity_type="branch_deletion", ref="refs/heads/master",
+                 before=fake_old["sha"], after="0" * 40, timestamp="2024-01-31T00:25:35Z"),
+        ]
+        r_forger = self.scan_fixture([fake_old, old], events_forger, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r_forger["verdict"], "UNSUPPORTED")
+        self.assertTrue(any(n.startswith("B7") and fake_old["sha"][:10] in n for n in r_forger["notes"]), r_forger["notes"])
+
+        # Case 5 (Round 9 truncation): old ref has >500 pushes before creation (asc read truncated).
+        # Push #501 in the unread middle delivers a stale 2020 commit before rename -> unread middle
+        # gets NO coverage, so B7 flags it at creation (`UNSUPPORTED`).
+        # Honest twin (push #501 delivers a fresh commit within 30d of creation) stays clean.
+        r0_t = self.commit("0" * 39 + "1", "2020-01-02T10:00:00Z")
+        r0_t["commit"]["committer"]["name"] = "GitHub"
+        r0_t["commit"]["verification"] = {"verified": True, "reason": "valid"}
+        c_list = [r0_t]
+        p_evs = []
+        prev_c = r0_t
+        base_d = dt.datetime(2023, 4, 1, 10, 0, tzinfo=dt.timezone.utc)
+        for i in range(1, 501):
+            ds = (base_d + dt.timedelta(hours=3 * i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ci = self.commit(f"{i+1:040x}", ds, prev_c["sha"])
+            c_list.append(ci)
+            p_evs.append(dict(id=2000 + i, activity_type="push", ref="refs/heads/master",
+                              before=prev_c["sha"], after=ci["sha"], timestamp=ds))
+            prev_c = ci
+        for stale_mid, want in ((True, "UNSUPPORTED"), (False, "CORROBORATED")):
+            mid_date = "2021-05-01T10:00:00Z" if stale_mid else "2026-11-25T10:00:00Z"
+            mid_c = self.commit("e" * 40, mid_date, prev_c["sha"])
+            all_c = list(reversed(c_list + [mid_c]))
+            p_all = p_evs + [dict(id=9000, activity_type="push", ref="refs/heads/master",
+                                  before=prev_c["sha"], after=mid_c["sha"], timestamp="2026-11-26T10:00:00Z")]
+            cre_t = [self.creation(mid_c["sha"], "2026-12-01T10:00:00Z")]
+            del_t = [dict(id=9001, activity_type="branch_deletion", ref="refs/heads/master",
+                          before=mid_c["sha"], after="0" * 40, timestamp="2026-12-01T10:00:05Z")]
+            graph_t = {c["sha"]: (scan.ts(c["commit"]["committer"]["date"]), [p["sha"] for p in c["parents"]],
+                                  scan.ts(c["commit"]["author"]["date"])) for c in all_c}
+            def fake_trunc_api(path, headers=False, token=None, _all_c=all_c, _p_all=p_all, _cre=cre_t, _del=del_t):
+                res, hdr = [], {"Link": ""}
+                if path == "/repos/x/rt":
+                    res = dict(created_at="2020-01-01T00:00:00Z", default_branch="main", fork=False, private=False)
+                elif path.startswith("/repos/x/rt/commits?per_page=100"):
+                    pg = int(path.split("&page=")[1].split("&")[0]) if "&page=" in path else 1
+                    res = _all_c[(pg - 1) * 100: pg * 100]
+                    last = (len(_all_c) + 99) // 100
+                    if pg == 1 and last > 1:
+                        hdr = {"Link": f'<https://api.github.com/repos/x/rt/commits?per_page=100&page={last}>; rel="last"'}
+                elif "/activity?" in path:
+                    q = scan.urllib.parse.parse_qs(path.split("?", 1)[1])
+                    at = q.get("activity_type", [None])[0]
+                    rq = q.get("ref", [None])[0]
+                    direction = q.get("direction", ["desc"])[0]
+                    if at == "branch_creation":
+                        res = _cre
+                    elif at == "branch_deletion":
+                        res = _del
+                    elif at in (None, "push") and rq in ("master", "refs/heads/master"):
+                        off = int(q.get("after", ["0"])[0])
+                        rows = sorted(_p_all, key=lambda e: e["timestamp"], reverse=(direction == "desc"))
+                        res = rows[off:off + 100]
+                        if off + 100 < len(rows):
+                            hdr = {"Link": f'<https://api.github.com/repos/x/rt/activity?ref=master&direction={direction}&per_page=100&after={off + 100}>; rel="next"'}
+                    elif at is None and rq is None and direction == "asc" and q.get("per_page") == ["1"]:
+                        res = [_p_all[0]]
+                return (res, hdr) if headers else res
+            with self.subTest(stale_mid=stale_mid), patch.object(scan, "api", fake_trunc_api), \
+                    patch.object(scan, "_default_api", fake_trunc_api), \
+                    patch.object(scan, "_arrival_graph", return_value=graph_t):
+                rt = scan.scan("x/rt", check_external=False)
+                self.assertEqual(rt["verdict"], want, rt["notes"])
+
+        # Case 6 (Round 11 #2 ref ranking): noisy feature-branch deletions appear first in the
+        # `branch_deletion` list within 7 days of creation, pushing the actual replaced ref (`9.x`
+        # or `master`) below the 2-ref limit. Ranking exact `before == creation.after` matches
+        # first and then by smallest |dt| to creation selects the real replaced ref within the
+        # 2-ref limit (zero extra API calls).
+        decoy_sha = "7" * 40
+        events_noisy_exact = [
+            dict(id=16869783900, activity_type="push", ref="refs/heads/9.x",
+                 before=self.merged, after=self.tip, timestamp="2023-10-25T23:16:00Z"),
+            dict(self.creation(self.tip, self.rename), id=16869783960),
+            # 3 noisy feature-branch deletions listed BEFORE `9.x`, all within 7 days of rename
+            dict(id=16869788601, activity_type="branch_deletion", ref="refs/heads/feat-a",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-30T12:00:00Z"),
+            dict(id=16869788602, activity_type="branch_deletion", ref="refs/heads/feat-b",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-30T18:00:00Z"),
+            dict(id=16869788603, activity_type="branch_deletion", ref="refs/heads/feat-c",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-31T00:00:00Z"),
+            # Real replaced ref `9.x` appears 4th with exact `before == self.tip`
+            dict(id=16869788609, activity_type="branch_deletion", ref="refs/heads/9.x",
+                 before=self.tip, after="0" * 40, timestamp="2024-01-31T00:25:35Z"),
+        ]
+        r_exact = self.scan_fixture([tip, old], events_noisy_exact, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r_exact["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any(n.startswith("B7") for n in r_exact["notes"]), r_exact["notes"])
+
+        # Case 6b: tie-breaker by proximity when no deletion has an exact `before == creation.after`
+        # (e.g. `master` had one more commit or was deleted 2 seconds after creation while decoys
+        # were deleted days earlier, listed first in the response).
+        events_noisy_dt = [
+            dict(id=16869783900, activity_type="push", ref="refs/heads/master",
+                 before=self.merged, after=self.tip, timestamp="2023-10-25T23:16:00Z"),
+            dict(self.creation(self.tip, self.rename), id=16869783960),
+            dict(id=16869788601, activity_type="branch_deletion", ref="refs/heads/feat-a",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-27T00:00:00Z"),
+            dict(id=16869788602, activity_type="branch_deletion", ref="refs/heads/feat-b",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-28T00:00:00Z"),
+            dict(id=16869788603, activity_type="branch_deletion", ref="refs/heads/feat-c",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-29T00:00:00Z"),
+            dict(id=16869788609, activity_type="branch_deletion", ref="refs/heads/master",
+                 before=decoy_sha, after="0" * 40, timestamp="2024-01-31T00:25:33Z"),
+        ]
+        r_dt = self.scan_fixture([tip, old], events_noisy_dt, [pr], [], tags={}, issues=[{"created_at": pr["created_at"]}])
+        self.assertEqual(r_dt["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any(n.startswith("B7") for n in r_dt["notes"]), r_dt["notes"])
 
     def test_rename_and_issue_only(self):
         # kazu-yamamoto/dns, /activity id 16869783960 and PR #34, with intermediate commits elided.
@@ -1215,6 +1371,251 @@ class Round8Tests(unittest.TestCase):
         self.assertEqual((len(items), truncated), (100, True))
         with patch.object(scan, "api", lambda path, headers=False, token=None: ([{"id": 1}], {"Link": ""})):
             self.assertEqual(scan._paginate_activity("/p1")[1], False)
+
+    def test_honest_signed_repo_with_long_lived_feature_or_cherrypick_caps_corroborated(self):
+        # Pinned trade-off (E1/E4 fix): an honest long-lived feature branch or old cherry-pick
+        # landed on a web-flow-signed repo drops from CORROBORATED to CONSISTENT, NOT CONFIRMED
+        # (never UNSUPPORTED or CONTRADICTED), because a dormant-repo forger produces the same
+        # graph/author-date shape (claude_probe/e1_author_committer_split_check.py,
+        # claude_probe/e4_dormant_side_branch_check.py).
+        root = self.commit("1" * 40, "2019-01-01T00:00:00Z")
+        root["commit"]["committer"]["name"] = "GitHub"
+        root["commit"]["verification"] = {"verified": True, "reason": "valid"}
+        feat = self.commit("2" * 40, "2019-05-01T00:00:00Z", root["sha"])
+        main = self.commit("3" * 40, "2021-01-01T00:00:00Z", root["sha"])
+        merge = self.commit("4" * 40, "2021-01-02T00:00:00Z", main["sha"], feat["sha"])
+        e = dict(id=2, activity_type="push", ref="refs/heads/main", before=main["sha"], after=merge["sha"],
+                 timestamp="2021-01-02T00:01:00Z")
+        r_feat = self.scan_fixture([merge, main, feat, root], [e], created="2019-01-01T00:00:00Z")
+        self.assertEqual(r_feat["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertTrue(any("corroboration withheld" in n and feat["sha"][:10] in n for n in r_feat["notes"]), r_feat["notes"])
+
+        # Same trade-off for an honest cherry-pick (old author date, fresh committer date) on a signed repo.
+        cp = self.commit("5" * 40, "2021-01-02T00:00:00Z", main["sha"])
+        cp["commit"]["author"]["date"] = "2019-05-01T00:00:00Z"
+        e_cp = dict(id=3, activity_type="push", ref="refs/heads/main", before=main["sha"], after=cp["sha"],
+                    timestamp="2021-01-02T00:01:00Z")
+        r_cp = self.scan_fixture([cp, main, root], [e_cp], created="2019-01-01T00:00:00Z")
+        self.assertEqual(r_cp["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertTrue(any("corroboration withheld" in n and cp["sha"][:10] in n for n in r_cp["notes"]), r_cp["notes"])
+
+        # Round 3 review #1 & #2: an unsigned repo (would NOT have been CORROBORATED anyway) with an
+        # excused side-branch commit must NOT emit a false "corroboration withheld" note; and a
+        # repo with both repo_gap > 1d and a cap trigger must keep the repo-gap explanation.
+        u_root = self.commit("6" * 40, "2019-01-01T00:00:00Z")
+        u_feat = self.commit("7" * 40, "2019-05-01T00:00:00Z", u_root["sha"])
+        u_main = self.commit("8" * 40, "2021-01-01T00:00:00Z", u_root["sha"])
+        u_merge = self.commit("9" * 40, "2021-01-02T00:00:00Z", u_main["sha"], u_feat["sha"])
+        e_u = dict(id=4, activity_type="push", ref="refs/heads/main", before=u_main["sha"], after=u_merge["sha"],
+                   timestamp="2021-01-02T00:01:00Z")
+        r_unsigned = self.scan_fixture([u_merge, u_main, u_feat, u_root], [e_u], created="2019-01-10T00:00:00Z")
+        self.assertEqual(r_unsigned["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertFalse(any("corroboration withheld" in n for n in r_unsigned["notes"]), r_unsigned["notes"])
+        self.assertTrue(any("precedes 2019-01-10" in n for n in r_unsigned["notes"]), r_unsigned["notes"])
+
+    def test_pr_merge_modes_must_not_trigger_c17(self):
+        # Round 4 review #1: `pr_merge` and `merge_queue_merge` feed `earliest_seen` / `earliest_present`
+        # (and therefore C17). Honest regular, squash, and rebase PR merges whose head commits are dated
+        # before the merge must never trigger C17 or CONTRADICTED.
+        root = self.commit("1" * 40, "2024-01-01T10:00:00Z")
+        root["commit"]["committer"]["name"] = "GitHub"
+        root["commit"]["verification"] = {"verified": True, "reason": "valid"}
+
+        # 1. Regular merge commit (web-flow signed at merge time)
+        pr_head = self.commit("2" * 40, "2024-01-05T10:00:00Z", root["sha"])
+        reg_merge = self.commit("3" * 40, "2024-01-06T12:00:00Z", root["sha"], pr_head["sha"])
+        reg_merge["commit"]["committer"]["name"] = "GitHub"
+        reg_merge["commit"]["verification"] = {"verified": True, "reason": "valid"}
+        ev_reg = dict(id=10, activity_type="pr_merge", ref="refs/heads/main",
+                      before=root["sha"], after=reg_merge["sha"], timestamp="2024-01-06T12:00:02Z")
+
+        # 2. Squash merge (author date = PR creation, committer date = merge time, web-flow signed)
+        squash = self.commit("4" * 40, "2024-01-07T12:00:00Z", reg_merge["sha"])
+        squash["commit"]["author"]["date"] = "2024-01-04T09:00:00Z"
+        squash["commit"]["committer"]["name"] = "GitHub"
+        squash["commit"]["verification"] = {"verified": True, "reason": "valid"}
+        ev_squash = dict(id=11, activity_type="pr_merge", ref="refs/heads/main",
+                         before=reg_merge["sha"], after=squash["sha"], timestamp="2024-01-07T12:00:01Z")
+
+        # 3. Rebase merge (preserves older author date, stamps committer date = merge time, unsigned)
+        rebase1 = self.commit("5" * 40, "2024-01-08T12:00:00Z", squash["sha"])
+        rebase1["commit"]["author"]["date"] = "2024-01-02T08:00:00Z"
+        rebase2 = self.commit("6" * 40, "2024-01-08T12:00:00Z", rebase1["sha"])
+        rebase2["commit"]["author"]["date"] = "2024-01-03T08:00:00Z"
+        ev_rebase = dict(id=12, activity_type="merge_queue_merge", ref="refs/heads/main",
+                         before=squash["sha"], after=rebase2["sha"], timestamp="2024-01-08T12:00:02Z")
+
+        r = self.scan_fixture(
+            [rebase2, rebase1, squash, reg_merge, pr_head, root],
+            [ev_reg, ev_squash, ev_rebase],
+            created="2024-01-01T09:00:00Z",
+        )
+        self.assertEqual(r["contradictions"], [], r["contradictions"])
+        self.assertEqual(r["verdict"], "CORROBORATED")
+
+    def test_refused_old_ref_object_and_not_our_ref_retry(self):
+        # Round 11 #1:
+        # (a) _arrival_graph must drop `not our ref <sha>` objects, retry (bounded), record in
+        #     `no_data`, and still return the graph for the remaining valid tips (local git repo,
+        #     no network).
+        # (b) One unservable/GC'd old-ref tip must never break the required default-branch graph
+        #     fetch in _stale_default_arrival (ShipSoft/shipdist regression).
+        import subprocess, tempfile
+        def git(cwd, *args, env=None, inp=None):
+            return subprocess.run(["git", "-C", cwd, *args], capture_output=True, check=True,
+                                  env=env, input=inp).stdout.decode().strip()
+        def mk_commit(cwd, msg, when, parents):
+            env = dict(os.environ, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when,
+                       GIT_AUTHOR_NAME="Dev", GIT_AUTHOR_EMAIL="dev@example.org",
+                       GIT_COMMITTER_NAME="Dev", GIT_COMMITTER_EMAIL="dev@example.org")
+            tree = git(cwd, "write-tree", env=env)
+            args = ["commit-tree", tree] + sum((["-p", p] for p in parents), [])
+            return subprocess.run(["git", "-C", cwd, *args], capture_output=True, check=True,
+                                  env=env, input=msg).stdout.decode().strip()
+
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "src")
+            os.makedirs(src)
+            git(src, "init", "-q")
+            git(src, "config", "uploadpack.allowAnySHA1InWant", "true")
+            c1 = mk_commit(src, b"init\n", "2020-01-01T00:00:00Z", [])
+            c2 = mk_commit(src, b"work\n", "2020-01-02T00:00:00Z", [c1])
+            git(src, "update-ref", "refs/heads/main", c2)
+            url = src.replace("\\", "/")
+            bogus = "f" * 40
+            no_data = []
+            env_patch = {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"url.{url}.insteadOf",
+                "GIT_CONFIG_VALUE_0": "https://github.com/x/refused.git",
+            }
+            with patch.dict(os.environ, env_patch), patch.object(scan, "TOKEN", ""):
+                g = scan._arrival_graph("x/refused", {c2, bogus}, no_data=no_data)
+            self.assertIn(c1, g)
+            self.assertIn(c2, g)
+            self.assertNotIn(bogus, g)
+            self.assertTrue(any("not our ref" in n and bogus[:10] in n for n in no_data), no_data)
+
+        # (b) Separate default-branch vs best-effort old-ref fetch: a refused old-ref tip
+        # fails the old-ref fetch without breaking the default-branch graph or dropping B7.
+        r0 = self.commit("a" * 40, "2018-01-02T10:00:00Z")
+        stale_c = self.commit("b" * 40, "2018-06-01T10:00:00Z", r0["sha"])
+        tip_c = self.commit("c" * 40, "2026-12-09T10:00:00Z", stale_c["sha"])
+        bogus_old = "d" * 40
+        cre = [self.creation(tip_c["sha"], "2026-12-09T10:05:00Z")]
+        dels = [dict(id=50, activity_type="branch_deletion", ref="refs/heads/master",
+                     before=tip_c["sha"], after="0" * 40, timestamp="2026-12-09T10:05:05Z")]
+        # Old ref `master` had an on-time push to `r0` (2018)? Use a 2026-12-08 push whose `after`
+        # is `bogus_old` (unservable), so old-ref fetch fails cleanly while default-branch graph stays intact.
+        old_push = [dict(id=10, activity_type="push", ref="refs/heads/master",
+                         before=r0["sha"], after=bogus_old, timestamp="2026-12-08T10:00:00Z")]
+        def_graph = {
+            r0["sha"]: (scan.ts(r0["commit"]["committer"]["date"]), [], scan.ts(r0["commit"]["author"]["date"])),
+            stale_c["sha"]: (scan.ts(stale_c["commit"]["committer"]["date"]), [r0["sha"]], scan.ts(stale_c["commit"]["author"]["date"])),
+            tip_c["sha"]: (scan.ts(tip_c["commit"]["committer"]["date"]), [stale_c["sha"]], scan.ts(tip_c["commit"]["author"]["date"])),
+        }
+        fetch_calls = []
+        def fake_graph(name, tips, no_data=None):
+            fetch_calls.append(set(tips))
+            # Refuse any fetch that includes the unservable old-ref tip
+            if bogus_old in tips:
+                return {}
+            return def_graph
+
+        def fake_api(path, headers=False, token=None):
+            res = []
+            if path == "/repos/x/ship":
+                res = dict(created_at="2018-01-01T00:00:00Z", default_branch="main", fork=False, private=False)
+            elif path.startswith("/repos/x/ship/commits?per_page=100"):
+                # Return only newest 1 commit so _arrival_graph MUST be used
+                res = [tip_c]
+            elif "/activity?" in path:
+                q = scan.urllib.parse.parse_qs(path.split("?", 1)[1])
+                at = q.get("activity_type", [None])[0]
+                rq = q.get("ref", [None])[0]
+                if at == "branch_creation":
+                    res = cre
+                elif at == "branch_deletion":
+                    res = dels
+                elif rq in ("master", "refs/heads/master"):
+                    res = old_push
+                elif at is None and rq is None and q.get("per_page") == ["1"]:
+                    res = old_push
+            return (res, {"Link": ""}) if headers else res
+
+        with patch.object(scan, "api", fake_api), patch.object(scan, "_default_api", fake_api), \
+                patch.object(scan, "_arrival_graph", fake_graph):
+            r = scan.scan("x/ship", check_external=False)
+        self.assertGreaterEqual(len(fetch_calls), 2, fetch_calls)
+        self.assertNotIn(bogus_old, fetch_calls[0])
+        self.assertEqual(r["verdict"], "UNSUPPORTED")
+        self.assertTrue(any(n.startswith("B7") and r0["sha"][:10] in n for n in r["notes"]), r["notes"])
+        self.assertFalse(any("graph incomplete" in n for n in r["no_data"]), r["no_data"])
+        self.assertTrue(any("prior-ref git fetch unavailable" in n for n in r["no_data"]), r["no_data"])
+
+    def test_force_push_preserved_message_lookup_cap(self):
+        # Round 7 review #2: _force_push_preserved must match dates in memory first and enforce
+        # MAX_PRESERVED_MSG_LOOKUPS on REST message fetches, falling back to capping CORROBORATED
+        # (never UNSUPPORTED/CONTRADICTED) when the cap is exceeded on date-matched commits.
+        n_commits = 10
+        old_chain, new_chain = [], []
+        p_o, p_n = [], []
+        for i in range(n_commits):
+            d = (dt.datetime(2023, 6, 1, 10, 0, tzinfo=dt.timezone.utc) + dt.timedelta(days=i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            o = self.commit(f"{i+1:040x}", d, *p_o)
+            o["commit"]["message"] = f"commit {i}"
+            n = self.commit(f"{i+101:040x}", d, *p_n)
+            n["commit"]["message"] = f"commit {i}"
+            old_chain.append(o); p_o = [o["sha"]]
+            new_chain.append(n); p_n = [n["sha"]]
+        # Only new tip has a web-flow signature on root? Keep root signed so cap is observable.
+        new_chain[0]["commit"]["committer"]["name"] = "GitHub"
+        new_chain[0]["commit"]["verification"] = {"verified": True, "reason": "valid"}
+        cre = [self.creation(old_chain[0]["sha"], "2023-06-01T10:05:00Z")]
+        pushes = [dict(id=10 + i, activity_type="push", ref="refs/heads/main",
+                       before=old_chain[i-1]["sha"], after=old_chain[i]["sha"],
+                       timestamp=(dt.datetime(2023, 6, 1, 10, 5, tzinfo=dt.timezone.utc) + dt.timedelta(days=i)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                  for i in range(1, n_commits)]
+        fp = [dict(id=999, activity_type="force_push", ref="refs/heads/main",
+                   before=old_chain[-1]["sha"], after=new_chain[-1]["sha"],
+                   timestamp="2026-12-09T10:00:00Z")]
+        all_c = list(reversed(new_chain)) + list(reversed(old_chain))
+        graph = {c["sha"]: (scan.ts(c["commit"]["committer"]["date"]), [p["sha"] for p in c["parents"]],
+                            scan.ts(c["commit"]["author"]["date"])) for c in all_c}
+        git_commit_calls = [0]
+        by_sha = {c["sha"]: c for c in all_c}
+        def fake_api(path, headers=False, token=None):
+            res = []
+            if path == "/repos/x/cap":
+                res = dict(created_at="2023-06-01T09:00:00Z", default_branch="main", fork=False, private=False)
+            elif path.startswith("/repos/x/cap/commits?per_page=100"):
+                # Return only the newest 1 commit so the other 9 lack messages initially
+                res = [new_chain[-1]]
+            elif path.startswith("/repos/x/cap/commits?sha="):
+                res = []  # force single-commit fallback to exercise hard cap
+            elif path.startswith("/repos/x/cap/git/commits/"):
+                git_commit_calls[0] += 1
+                c = by_sha.get(path.rsplit("/", 1)[1])
+                res = c["commit"] if c else None
+            elif path.startswith("/repos/x/cap/compare/"):
+                res = {"_orphan": True}
+            elif "activity_type=force_push" in path:
+                res = fp
+            elif "activity_type=branch_creation" in path:
+                res = cre
+            elif "activity_type=push" in path:
+                res = pushes
+            elif "/activity?direction=asc&per_page=1" in path:
+                res = cre
+            return (res, {"Link": ""}) if headers else res
+
+        with patch.object(scan, "api", fake_api), patch.object(scan, "_default_api", fake_api), \
+                patch.object(scan, "_arrival_graph", return_value=graph), \
+                patch.object(scan, "MAX_PRESERVED_MSG_LOOKUPS", 4):
+            r = scan.scan("x/cap", check_external=False)
+        self.assertLessEqual(git_commit_calls[0], 4)  # bounded strictly by MAX_PRESERVED_MSG_LOOKUPS
+        self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertTrue(any("reached cap" in n for n in r["no_data"]), r["no_data"])
 
     def test_archive_identity(self):
         old = self.commit("3" * 40, "2015-01-01T00:00:00Z")
