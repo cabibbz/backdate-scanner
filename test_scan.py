@@ -1243,6 +1243,46 @@ class Round8Tests(unittest.TestCase):
         self.assertEqual(r_cp["verdict"], "CONSISTENT, NOT CONFIRMED")
         self.assertTrue(any("corroboration withheld" in n and cp["sha"][:10] in n for n in r_cp["notes"]), r_cp["notes"])
 
+    def test_pr_merge_modes_must_not_trigger_c17(self):
+        # Round 4 review #1: `pr_merge` and `merge_queue_merge` feed `earliest_seen` / `earliest_present`
+        # (and therefore C17). Honest regular, squash, and rebase PR merges whose head commits are dated
+        # before the merge must never trigger C17 or CONTRADICTED.
+        root = self.commit("1" * 40, "2024-01-01T10:00:00Z")
+        root["commit"]["committer"]["name"] = "GitHub"
+        root["commit"]["verification"] = {"verified": True, "reason": "valid"}
+
+        # 1. Regular merge commit (web-flow signed at merge time)
+        pr_head = self.commit("2" * 40, "2024-01-05T10:00:00Z", root["sha"])
+        reg_merge = self.commit("3" * 40, "2024-01-06T12:00:00Z", root["sha"], pr_head["sha"])
+        reg_merge["commit"]["committer"]["name"] = "GitHub"
+        reg_merge["commit"]["verification"] = {"verified": True, "reason": "valid"}
+        ev_reg = dict(id=10, activity_type="pr_merge", ref="refs/heads/main",
+                      before=root["sha"], after=reg_merge["sha"], timestamp="2024-01-06T12:00:02Z")
+
+        # 2. Squash merge (author date = PR creation, committer date = merge time, web-flow signed)
+        squash = self.commit("4" * 40, "2024-01-07T12:00:00Z", reg_merge["sha"])
+        squash["commit"]["author"]["date"] = "2024-01-04T09:00:00Z"
+        squash["commit"]["committer"]["name"] = "GitHub"
+        squash["commit"]["verification"] = {"verified": True, "reason": "valid"}
+        ev_squash = dict(id=11, activity_type="pr_merge", ref="refs/heads/main",
+                         before=reg_merge["sha"], after=squash["sha"], timestamp="2024-01-07T12:00:01Z")
+
+        # 3. Rebase merge (preserves older author date, stamps committer date = merge time, unsigned)
+        rebase1 = self.commit("5" * 40, "2024-01-08T12:00:00Z", squash["sha"])
+        rebase1["commit"]["author"]["date"] = "2024-01-02T08:00:00Z"
+        rebase2 = self.commit("6" * 40, "2024-01-08T12:00:00Z", rebase1["sha"])
+        rebase2["commit"]["author"]["date"] = "2024-01-03T08:00:00Z"
+        ev_rebase = dict(id=12, activity_type="merge_queue_merge", ref="refs/heads/main",
+                         before=squash["sha"], after=rebase2["sha"], timestamp="2024-01-08T12:00:02Z")
+
+        r = self.scan_fixture(
+            [rebase2, rebase1, squash, reg_merge, pr_head, root],
+            [ev_reg, ev_squash, ev_rebase],
+            created="2024-01-01T09:00:00Z",
+        )
+        self.assertEqual(r["contradictions"], [], r["contradictions"])
+        self.assertEqual(r["verdict"], "CORROBORATED")
+
     def test_archive_identity(self):
         old = self.commit("3" * 40, "2015-01-01T00:00:00Z")
         snapshot = "a" * 40
