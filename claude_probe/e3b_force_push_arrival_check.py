@@ -104,14 +104,20 @@ def run_graph_stub(repo, created, commits, head_sha, act_by_type, first_logged):
                     break
         return (res, {"Link": ""}) if headers else res
 
-    orig_api, orig_def, orig_ag = scan.api, scan._default_api, scan._arrival_graph
+    orig_api, orig_def, orig_ag, orig_as = scan.api, scan._default_api, scan._arrival_graph, scan.api_status
+    def fake_api_status(path, headers=False, token=None):
+        res = fake_api(path, headers=False, token=token)
+        if isinstance(res, dict) and res.get("_orphan"):
+            return (404, None, {}) if headers else (404, None)
+        return (200, res, {}) if headers else (200, res)
     try:
         scan.api = fake_api
         scan._default_api = fake_api
+        scan.api_status = fake_api_status
         scan._arrival_graph = lambda name, tips: graph
         return scan.scan(repo, check_external=False)
     finally:
-        scan.api, scan._default_api, scan._arrival_graph = orig_api, orig_def, orig_ag
+        scan.api, scan._default_api, scan._arrival_graph, scan.api_status = orig_api, orig_def, orig_ag, orig_as
 
 
 def case_original_e3b_with_push_logged():
