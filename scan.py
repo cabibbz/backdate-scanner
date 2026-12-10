@@ -1878,17 +1878,22 @@ def _arrival_graph(name, tips):
             # stdin avoids OS command-line limits on long lists of observed tips.
             run(["fetch", "--quiet", "--no-tags", "--filter=tree:0", "--stdin",
                  f"https://github.com/{name}.git"], input="\n".join(sorted(tips)).encode())
-            data = run(["rev-list", "--parents", "--format=%ct %at %H %P", "--stdin"],
+            data = run(["rev-list", "--parents", "--format=%ct%x1f%at%x1f%H%x1f%P%x1f%B%x1e", "--stdin"],
                        input="\n".join(sorted(tips)).encode()).stdout
         graph = {}
-        for row in data.decode("ascii").splitlines():
-            if row.startswith("commit "):
+        for rec in data.decode("utf-8", "replace").split("\x1e"):
+            rec = rec.lstrip("\r\n")
+            if not rec:
                 continue
-            parts = row.split()
-            if len(parts) < 3:
+            nl = rec.find("\n")
+            if rec.startswith("commit ") and nl != -1:
+                rec = rec[nl + 1:]
+            parts = rec.split("\x1f", 4)
+            if len(parts) < 4:
                 continue
-            cdate, adate, sha, *parents = parts
-            graph[sha] = (int(cdate), parents, int(adate))
+            cdate, adate, sha, pstr = parts[:4]
+            msg = parts[4] if len(parts) > 4 else ""
+            graph[sha] = (int(cdate), pstr.split(), int(adate), msg)
         return graph
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
@@ -1939,7 +1944,7 @@ def _first_parent_or_new_root(graph, tip, added):
 
 def _stale_default_arrival(name, branch, head, commits, creations, pushes, observed, inherited,
                            prs, releases, notes, no_data, deliveries_truncated=False,
-                           trunc_boundary=None):
+                           trunc_boundary=None, created=None):
     """Find a stale delivery using pinned Git history and times observed on the default ref.
     Returns (stale_note_or_None, cap_note_or_None).
     - stale_note: committer-date staleness (>30d) -> drives UNSUPPORTED.
@@ -1959,9 +1964,11 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             ts(c["commit"]["committer"]["date"]),
             [p["sha"] for p in c["parents"]],
             ts(c["commit"]["author"]["date"]),
+            c["commit"].get("message") or "",
         )
         for c in commits if "parents" in c
     }
+    msg_by_sha = {c["sha"]: (c["commit"].get("message") or "") for c in commits if "commit" in c}
     tips = {s for e in events for s in (e.get("before"), e["after"]) if s and s != zero} | {head}
     needed = set()
     for tip in tips:
@@ -1970,7 +1977,12 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         fetched = _arrival_graph(name, tips)
         if fetched:
             graph = {
-                sha: (entry[0], entry[1], entry[2] if len(entry) > 2 else entry[0])
+                sha: (
+                    entry[0],
+                    entry[1],
+                    entry[2] if len(entry) > 2 else entry[0],
+                    entry[3] if len(entry) > 3 else msg_by_sha.get(sha),
+                )
                 for sha, entry in fetched.items()
             }
             needed = set(graph) | tips
@@ -1986,6 +1998,70 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
 
     def _adate(entry):
         return entry[2] if len(entry) > 2 else entry[0]
+
+    def _msg(sha):
+        entry = graph.get(sha)
+        if entry is not None and len(entry) > 3 and entry[3] is not None:
+            return entry[3]
+        if sha in msg_by_sha:
+            return msg_by_sha[sha]
+        return None
+
+    def _ensure_messages(shas, tip_hint=None):
+        """Populate missing commit messages (e.g. when a test stubs `_arrival_graph` with 3-tuples)."""
+        missing = [s for s in shas if _msg(s) is None]
+        if not missing:
+            return
+        if tip_hint:
+            rows = api(f"/repos/{name}/commits?sha={tip_hint}&per_page=100") or []
+            for row in rows:
+                if isinstance(row, dict) and row.get("sha") and isinstance(row.get("commit"), dict):
+                    msg_by_sha[row["sha"]] = row["commit"].get("message") or ""
+        for s in missing:
+            if _msg(s) is not None:
+                continue
+            c = api(f"/repos/{name}/git/commits/{s}")
+            if isinstance(c, dict) and "message" in c:
+                msg_by_sha[s] = c.get("message") or ""
+
+    def _force_push_preserved(added_shas, before_tip, new_tip):
+        """Return map {new_sha: old_sha} for date-preserving copies of commits in `before_tip`'s
+        history (same committer date, author date within 1s, and normalized message without trailers).
+        Matches Claude Round 6 fix: honest `git filter-repo` / mailmap / relicense rewrites take
+        the original commit's observation so they do not become UNSUPPORTED, while capping
+        CORROBORATED because metadata-only alignment cannot prove content (bug pattern 6)."""
+        if not before_tip or before_tip == zero or not added_shas:
+            return {}
+        old_shas = _reachable(graph, before_tip)
+        if not old_shas:
+            return {}
+        _ensure_messages(added_shas, tip_hint=new_tip)
+        _ensure_messages(old_shas, tip_hint=before_tip)
+        old_by_msg = {}
+        for osha in old_shas:
+            om = _msg(osha)
+            if om is None:
+                continue
+            oentry = graph[osha]
+            key = _message_without_trailers(om)
+            old_by_msg.setdefault(key, []).append((osha, oentry[0], _adate(oentry)))
+        matched = {}
+        for nsha in added_shas:
+            nm = _msg(nsha)
+            if nm is None:
+                continue
+            nentry = graph[nsha]
+            ncd, nad = nentry[0], _adate(nentry)
+            key = _message_without_trailers(nm)
+            opts = [
+                osha for osha, ocd, oad in old_by_msg.get(key, ())
+                if abs(ocd - ncd) <= 1 and abs(oad - nad) <= 1
+            ]
+            if opts:
+                # Prefer the earliest server observation among matching old copies
+                best_old = min(opts, key=lambda o: (observed.get(o, float("inf")), o))
+                matched[nsha] = best_old
+        return matched
 
     cap_hits = []  # list of (claim_ts, sha, note_str) for oldest-first CORROBORATED cap
 
@@ -2094,10 +2170,45 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         return (f"{tag} {branch} {kind} {timing} delivered commit {sha[:10]}{where} claiming "
                 f"{field} date {day(date)} (at least {lag:,.0f} days earlier)")
 
-    def inspect(tip, when, kind, prior):
+    def inspect(tip, when, kind, prior, base=None):
         added = _reachable(graph, tip, prior)
         candidates = {s for s in added if stale(s, graph[s][0], when)}
         author_candidates = {s for s in added if stale(s, _adate(graph[s]), when)}
+        if (candidates or author_candidates) and kind == "force_push" and base and base != zero:
+            # Round 6 fix: on a date-preserving force-push rewrite (e.g. git filter-repo),
+            # a delivered commit whose (committer date, author date, message) matches a commit
+            # in `before` takes that original commit's observation so honest rewrites do not
+            # become UNSUPPORTED. Because the match is metadata-only (Pattern 6), it always
+            # caps CORROBORATED.
+            preserved_map = _force_push_preserved(candidates | author_candidates, base, tip)
+            if preserved_map:
+                excused_fp = set()
+                for nsha, osha in preserved_map.items():
+                    orig_obs = observed.get(osha)
+                    # If the original commit existed before activity logging began (pre-2023-03-07,
+                    # so `orig_obs` is only the force_push's own `when` or absent), a date-preserving
+                    # copy of an older pre-log commit is still a preserved copy; otherwise require
+                    # the original's own observation to not be stale (e.g. a previously stale commit
+                    # rewritten with the same stale date stays stale).
+                    if orig_obs is not None and not stale(osha, graph[nsha][0], orig_obs):
+                        excused_fp.add(nsha)
+                    elif (
+                        (orig_obs is None or orig_obs == when)
+                        and created is not None
+                        and created < ACTIVITY_LOG_START
+                        and graph[osha][0] < ACTIVITY_LOG_START
+                    ):
+                        excused_fp.add(nsha)
+                if excused_fp:
+                    candidates -= excused_fp
+                    author_candidates -= excused_fp
+                    oldest_fp = min(excused_fp, key=lambda s: (graph[s][0], s))
+                    fp_date = graph[oldest_fp][0]
+                    record_cap(
+                        fp_date, oldest_fp,
+                        f"corroboration withheld: {branch} force_push on {day(when)} rewrote commit {oldest_fp[:10]} "
+                        f"with preserved dates ({day(fp_date)}); date-preserving history rewrites cannot be corroborated",
+                    )
         anchors_covered = set()
         if (candidates or author_candidates) and kind == "branch_creation":
             anchors = historical_anchor(tip, when, added | prior)
@@ -2182,7 +2293,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             # while newly introduced commits not reachable from `before` are checked at `when`.
             if ev_kind == "force_push" and base and base != zero:
                 prior = prior | _reachable(graph, base)
-            hit = inspect(tip, when, ev_kind, prior)
+            hit = inspect(tip, when, ev_kind, prior, base=base)
             if hit:
                 return hit, best_cap()
             prior.update(_reachable(graph, tip, prior))
@@ -2497,6 +2608,7 @@ def scan(name, check_external=True, use_clone=False):
         earliest_present, fork_floors, prs, releases, out["notes"], out["no_data"],
         deliveries_truncated=bool(act_meta.get("deliveries_def_truncated")),
         trunc_boundary=act_meta.get("deliveries_trunc_boundary"),
+        created=created,
     )
     stale_arrival_detected = bool(stale_note)
     corroboration_capped = bool(b7_cap_note)
