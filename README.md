@@ -56,3 +56,7 @@ A full live suite costs about 770 API requests, out of GitHub's 5,000 per hour p
 - Fork provenance stops at the immediate parent. The compare call caps at 250 commits, so a fork with more than 250 commits of its own is reported as not checked rather than trusted.
 - Without `--clone`, content checks see a sample of commits on the default branch and up to 10 extra branches.
 - The false-accusation rate is bounded, not established: 0 of 20 random repos (0 to 16.1% at 95% confidence).
+
+## License
+
+MIT. See `LICENSE`. The files in `schemas/` are copies of GitHub's published API descriptions and remain under GitHub's own terms.
