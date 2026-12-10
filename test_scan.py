@@ -1297,6 +1297,70 @@ class Round8Tests(unittest.TestCase):
         self.assertEqual(r["contradictions"], [], r["contradictions"])
         self.assertEqual(r["verdict"], "CORROBORATED")
 
+    def test_force_push_preserved_message_lookup_cap(self):
+        # Round 7 review #2: _force_push_preserved must match dates in memory first and enforce
+        # MAX_PRESERVED_MSG_LOOKUPS on REST message fetches, falling back to capping CORROBORATED
+        # (never UNSUPPORTED/CONTRADICTED) when the cap is exceeded on date-matched commits.
+        n_commits = 10
+        old_chain, new_chain = [], []
+        p_o, p_n = [], []
+        for i in range(n_commits):
+            d = (dt.datetime(2023, 6, 1, 10, 0, tzinfo=dt.timezone.utc) + dt.timedelta(days=i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            o = self.commit(f"{i+1:040x}", d, *p_o)
+            o["commit"]["message"] = f"commit {i}"
+            n = self.commit(f"{i+101:040x}", d, *p_n)
+            n["commit"]["message"] = f"commit {i}"
+            old_chain.append(o); p_o = [o["sha"]]
+            new_chain.append(n); p_n = [n["sha"]]
+        # Only new tip has a web-flow signature on root? Keep root signed so cap is observable.
+        new_chain[0]["commit"]["committer"]["name"] = "GitHub"
+        new_chain[0]["commit"]["verification"] = {"verified": True, "reason": "valid"}
+        cre = [self.creation(old_chain[0]["sha"], "2023-06-01T10:05:00Z")]
+        pushes = [dict(id=10 + i, activity_type="push", ref="refs/heads/main",
+                       before=old_chain[i-1]["sha"], after=old_chain[i]["sha"],
+                       timestamp=(dt.datetime(2023, 6, 1, 10, 5, tzinfo=dt.timezone.utc) + dt.timedelta(days=i)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                  for i in range(1, n_commits)]
+        fp = [dict(id=999, activity_type="force_push", ref="refs/heads/main",
+                   before=old_chain[-1]["sha"], after=new_chain[-1]["sha"],
+                   timestamp="2026-12-09T10:00:00Z")]
+        all_c = list(reversed(new_chain)) + list(reversed(old_chain))
+        graph = {c["sha"]: (scan.ts(c["commit"]["committer"]["date"]), [p["sha"] for p in c["parents"]],
+                            scan.ts(c["commit"]["author"]["date"])) for c in all_c}
+        git_commit_calls = [0]
+        by_sha = {c["sha"]: c for c in all_c}
+        def fake_api(path, headers=False, token=None):
+            res = []
+            if path == "/repos/x/cap":
+                res = dict(created_at="2023-06-01T09:00:00Z", default_branch="main", fork=False, private=False)
+            elif path.startswith("/repos/x/cap/commits?per_page=100"):
+                # Return only the newest 1 commit so the other 9 lack messages initially
+                res = [new_chain[-1]]
+            elif path.startswith("/repos/x/cap/commits?sha="):
+                res = []  # force single-commit fallback to exercise hard cap
+            elif path.startswith("/repos/x/cap/git/commits/"):
+                git_commit_calls[0] += 1
+                c = by_sha.get(path.rsplit("/", 1)[1])
+                res = c["commit"] if c else None
+            elif path.startswith("/repos/x/cap/compare/"):
+                res = {"_orphan": True}
+            elif "activity_type=force_push" in path:
+                res = fp
+            elif "activity_type=branch_creation" in path:
+                res = cre
+            elif "activity_type=push" in path:
+                res = pushes
+            elif "/activity?direction=asc&per_page=1" in path:
+                res = cre
+            return (res, {"Link": ""}) if headers else res
+
+        with patch.object(scan, "api", fake_api), patch.object(scan, "_default_api", fake_api), \
+                patch.object(scan, "_arrival_graph", return_value=graph), \
+                patch.object(scan, "MAX_PRESERVED_MSG_LOOKUPS", 4):
+            r = scan.scan("x/cap", check_external=False)
+        self.assertLessEqual(git_commit_calls[0], 4)  # bounded strictly by MAX_PRESERVED_MSG_LOOKUPS
+        self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertTrue(any("reached cap" in n for n in r["no_data"]), r["no_data"])
+
     def test_archive_identity(self):
         old = self.commit("3" * 40, "2015-01-01T00:00:00Z")
         snapshot = "a" * 40

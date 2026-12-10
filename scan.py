@@ -1855,8 +1855,13 @@ def _fork_provenance(name, repo, head_sha, default_commits, no_data):
     return floors, dates, direct_unique
 
 
+MAX_PRESERVED_MSG_LOOKUPS = 40  # hard cap on REST /git/commits/{sha} calls for force_push message checks
+
+
 def _arrival_graph(name, tips):
-    """Read immutable commit headers in one treeless fetch, independent of REST page limits."""
+    """Read immutable commit headers in one treeless fetch, independent of REST page limits.
+    Output format uses ONLY git-generated digits and hex (`%ct %at %H %P`) — never any
+    forger-controlled commit message bytes (Round 7 graph-injection fix)."""
     if not tips or not all(re.fullmatch(r"[0-9a-fA-F]{40}", sha) for sha in tips):
         return {}
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", name):
@@ -1878,22 +1883,19 @@ def _arrival_graph(name, tips):
             # stdin avoids OS command-line limits on long lists of observed tips.
             run(["fetch", "--quiet", "--no-tags", "--filter=tree:0", "--stdin",
                  f"https://github.com/{name}.git"], input="\n".join(sorted(tips)).encode())
-            data = run(["rev-list", "--parents", "--format=%ct%x1f%at%x1f%H%x1f%P%x1f%B%x1e", "--stdin"],
+            data = run(["rev-list", "--parents", "--format=%ct %at %H %P", "--stdin"],
                        input="\n".join(sorted(tips)).encode()).stdout
         graph = {}
-        for rec in data.decode("utf-8", "replace").split("\x1e"):
-            rec = rec.lstrip("\r\n")
-            if not rec:
+        for row in data.decode("ascii").splitlines():
+            if row.startswith("commit "):
                 continue
-            nl = rec.find("\n")
-            if rec.startswith("commit ") and nl != -1:
-                rec = rec[nl + 1:]
-            parts = rec.split("\x1f", 4)
-            if len(parts) < 4:
+            parts = row.split()
+            if len(parts) < 3:
                 continue
-            cdate, adate, sha, pstr = parts[:4]
-            msg = parts[4] if len(parts) > 4 else ""
-            graph[sha] = (int(cdate), pstr.split(), int(adate), msg)
+            cdate, adate, sha, *parents = parts
+            if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+                continue
+            graph[sha] = (int(cdate), parents, int(adate))
         return graph
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
@@ -1964,7 +1966,6 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             ts(c["commit"]["committer"]["date"]),
             [p["sha"] for p in c["parents"]],
             ts(c["commit"]["author"]["date"]),
-            c["commit"].get("message") or "",
         )
         for c in commits if "parents" in c
     }
@@ -1981,7 +1982,6 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                     entry[0],
                     entry[1],
                     entry[2] if len(entry) > 2 else entry[0],
-                    entry[3] if len(entry) > 3 else msg_by_sha.get(sha),
                 )
                 for sha, entry in fetched.items()
             }
@@ -1999,69 +1999,97 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
     def _adate(entry):
         return entry[2] if len(entry) > 2 else entry[0]
 
-    def _msg(sha):
-        entry = graph.get(sha)
-        if entry is not None and len(entry) > 3 and entry[3] is not None:
-            return entry[3]
-        if sha in msg_by_sha:
-            return msg_by_sha[sha]
-        return None
+    msg_lookups_used = 0
 
     def _ensure_messages(shas, tip_hint=None):
-        """Populate missing commit messages (e.g. when a test stubs `_arrival_graph` with 3-tuples)."""
-        missing = [s for s in shas if _msg(s) is None]
+        """Fetch commit messages ONLY for date-matched candidate SHAs via REST, with a hard cap
+        (MAX_PRESERVED_MSG_LOOKUPS across the whole scan: at most 2 list calls + cap single-commit
+        calls). Returns True if every requested SHA's message is known, False if cap hit."""
+        nonlocal msg_lookups_used
+        missing = [s for s in shas if s not in msg_by_sha]
         if not missing:
-            return
-        if tip_hint:
+            return True
+        if tip_hint and msg_lookups_used < MAX_PRESERVED_MSG_LOOKUPS:
+            msg_lookups_used += 1
             rows = api(f"/repos/{name}/commits?sha={tip_hint}&per_page=100") or []
             for row in rows:
                 if isinstance(row, dict) and row.get("sha") and isinstance(row.get("commit"), dict):
                     msg_by_sha[row["sha"]] = row["commit"].get("message") or ""
         for s in missing:
-            if _msg(s) is not None:
+            if s in msg_by_sha:
                 continue
+            if msg_lookups_used >= MAX_PRESERVED_MSG_LOOKUPS:
+                return False
+            msg_lookups_used += 1
             c = api(f"/repos/{name}/git/commits/{s}")
             if isinstance(c, dict) and "message" in c:
                 msg_by_sha[s] = c.get("message") or ""
+        return all(s in msg_by_sha for s in shas)
 
     def _force_push_preserved(added_shas, before_tip, new_tip):
-        """Return map {new_sha: old_sha} for date-preserving copies of commits in `before_tip`'s
+        """Return (matched_map, capped_shas) for date-preserving copies of commits in `before_tip`'s
         history (same committer date, author date within 1s, and normalized message without trailers).
-        Matches Claude Round 6 fix: honest `git filter-repo` / mailmap / relicense rewrites take
-        the original commit's observation so they do not become UNSUPPORTED, while capping
-        CORROBORATED because metadata-only alignment cannot prove content (bug pattern 6)."""
+        Matches dates FIRST in memory, then fetches messages only for date-matched candidates up to
+        MAX_PRESERVED_MSG_LOOKUPS. If the message-lookup cap is exceeded for date-matched commits,
+        those commits are returned in `capped_shas` so the caller caps CORROBORATED rather than
+        issuing unbounded REST requests (Round 7 review #2)."""
         if not before_tip or before_tip == zero or not added_shas:
-            return {}
+            return {}, set()
         old_shas = _reachable(graph, before_tip)
         if not old_shas:
-            return {}
-        _ensure_messages(added_shas, tip_hint=new_tip)
-        _ensure_messages(old_shas, tip_hint=before_tip)
-        old_by_msg = {}
+            return {}, set()
+        # Step 1: index old commits by integer committer timestamp (in-memory, 0 API calls)
+        old_by_sec = {}
         for osha in old_shas:
-            om = _msg(osha)
-            if om is None:
-                continue
             oentry = graph[osha]
-            key = _message_without_trailers(om)
-            old_by_msg.setdefault(key, []).append((osha, oentry[0], _adate(oentry)))
-        matched = {}
+            sec = int(oentry[0])
+            old_by_sec.setdefault(sec, []).append((osha, oentry[0], _adate(oentry)))
+        # Step 2: collect ONLY date-matched (new_sha -> [old_sha, ...]) candidates
+        date_pairs = {}
+        cand_new = set()
+        cand_old = set()
         for nsha in added_shas:
-            nm = _msg(nsha)
-            if nm is None:
-                continue
             nentry = graph[nsha]
             ncd, nad = nentry[0], _adate(nentry)
-            key = _message_without_trailers(nm)
-            opts = [
-                osha for osha, ocd, oad in old_by_msg.get(key, ())
-                if abs(ocd - ncd) <= 1 and abs(oad - nad) <= 1
-            ]
+            sec = int(ncd)
+            opts = []
+            for s_off in (sec - 1, sec, sec + 1):
+                for osha, ocd, oad in old_by_sec.get(s_off, ()):
+                    if abs(ocd - ncd) <= 1 and abs(oad - nad) <= 1:
+                        opts.append(osha)
             if opts:
-                # Prefer the earliest server observation among matching old copies
-                best_old = min(opts, key=lambda o: (observed.get(o, float("inf")), o))
+                date_pairs[nsha] = opts
+                cand_new.add(nsha)
+                cand_old.update(opts)
+        if not date_pairs:
+            return {}, set()
+        # Step 3: fetch messages ONLY for date-matched candidates, bounded by MAX_PRESERVED_MSG_LOOKUPS
+        _ensure_messages(sorted(cand_new), tip_hint=new_tip)
+        _ensure_messages(sorted(cand_old), tip_hint=before_tip)
+        matched = {}
+        cap_exceeded = set()
+        for nsha, opts in date_pairs.items():
+            nm = msg_by_sha.get(nsha)
+            if nm is None:
+                if msg_lookups_used >= MAX_PRESERVED_MSG_LOOKUPS:
+                    cap_exceeded.add(nsha)
+                continue
+            nkey = _message_without_trailers(nm)
+            msg_opts = []
+            missing_old = False
+            for osha in opts:
+                om = msg_by_sha.get(osha)
+                if om is None:
+                    missing_old = True
+                    continue
+                if _message_without_trailers(om) == nkey:
+                    msg_opts.append(osha)
+            if msg_opts:
+                best_old = min(msg_opts, key=lambda o: (observed.get(o, float("inf")), o))
                 matched[nsha] = best_old
-        return matched
+            elif missing_old and msg_lookups_used >= MAX_PRESERVED_MSG_LOOKUPS:
+                cap_exceeded.add(nsha)
+        return matched, cap_exceeded
 
     cap_hits = []  # list of (claim_ts, sha, note_str) for oldest-first CORROBORATED cap
 
@@ -2175,13 +2203,14 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         candidates = {s for s in added if stale(s, graph[s][0], when)}
         author_candidates = {s for s in added if stale(s, _adate(graph[s]), when)}
         if (candidates or author_candidates) and kind == "force_push" and base and base != zero:
-            # Round 6 fix: on a date-preserving force-push rewrite (e.g. git filter-repo),
+            # Round 6 + Round 7 fix: on a date-preserving force-push rewrite (e.g. git filter-repo),
             # a delivered commit whose (committer date, author date, message) matches a commit
             # in `before` takes that original commit's observation so honest rewrites do not
             # become UNSUPPORTED. Because the match is metadata-only (Pattern 6), it always
-            # caps CORROBORATED.
-            preserved_map = _force_push_preserved(candidates | author_candidates, base, tip)
-            if preserved_map:
+            # caps CORROBORATED. Message lookups are bounded by MAX_PRESERVED_MSG_LOOKUPS;
+            # date-matched candidates past the cap also fall back to capping CORROBORATED.
+            preserved_map, cap_exceeded = _force_push_preserved(candidates | author_candidates, base, tip)
+            if preserved_map or cap_exceeded:
                 excused_fp = set()
                 for nsha, osha in preserved_map.items():
                     orig_obs = observed.get(osha)
@@ -2199,6 +2228,12 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                         and graph[osha][0] < ACTIVITY_LOG_START
                     ):
                         excused_fp.add(nsha)
+                if cap_exceeded:
+                    excused_fp |= cap_exceeded
+                    no_data.append(
+                        f"B7 force_push preserved-copy message check reached cap ({MAX_PRESERVED_MSG_LOOKUPS} requests); "
+                        f"{len(cap_exceeded)} date-matched commit(s) capped rather than flagged"
+                    )
                 if excused_fp:
                     candidates -= excused_fp
                     author_candidates -= excused_fp
