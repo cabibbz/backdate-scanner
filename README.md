@@ -11,13 +11,15 @@ Git commit dates are written by whoever makes the commit, so any date can be fak
 
 ## Status (2026-12-10)
 
-- `scan.py` sha256 prefix `564ede070a61`.
-- `test_scan.py`: 62 tests (54 offline, 8 live). All 62 pass.
+- `scan.py` sha256 prefix `09e8232d6b8c`.
+- `test_scan.py`: 66 tests (58 offline, 8 live). All 66 pass.
   - The offline suite (`python test_scan.py --unit-only`) also runs every script in `claude_probe/` and requires each one to exit 0.
   - The 8 live tests scan the author's specimen and lab repos, which are private, so the live tests pass only with the author's token.
-- Known open items are ranked under "Still open" in `PROOF_RULES.md`. The two main ones are listed below.
-  - When a repo renames its default branch and the tip was pushed directly after the last pull request or immutable release, the scanner leaves the repo `UNSUPPORTED` when it could confirm it.
-  - A forger who makes the treeless `git fetch` fail pushes the arrival check onto its REST fallback, which skips truncated ranges.
+- Measured on 118 public repos chosen to be hard for it (Codex rounds 10 to 13): 0 false accusations (0 of 40 on a uniform random control, 0 to 8.81% at 95%).
+- Known open items are ranked under "Still open" in `PROOF_RULES.md`. The main ones:
+  - Renamed default branches: 17 of 28 honest renamed repos are still `UNSUPPORTED` (was 26), mostly old branches with very long logs or records that GitHub no longer serves.
+  - A forger who makes the treeless `git fetch` time out pushes the arrival check onto its REST fallback.
+  - Content checks read at most 6 manifest files per tree, so decoy files can crowd out the real ones.
 
 ## Layout
 

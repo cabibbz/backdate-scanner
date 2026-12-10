@@ -460,3 +460,14 @@ branches). 172 GitHub requests. Data: `codex_probe/round12/RENAME_RESULTS.md` (l
   drop refused SHAs and retry.
 - **Ranking fix measured before implementation:** exact deletion-before = creation-after matches first, then time
   distance: 6 more verdicts improve (1 `CORROBORATED`, 5 `CONSISTENT`), both rename probes still pass. Assigned to Hermes.
+
+## Round 13 (Hermes's two follow-ups measured; branch merged, 2026-12-10)
+
+`93696c8` (required tips first, old-ref tips best-effort, `not our ref` retry) restored `ShipSoft/shipdist`'s
+default-branch graph with no verdict change. `34c6197` (old-ref ranking) delivered all six predicted rename
+improvements plus `acheong08/EdgeGPT` (`UNSUPPORTED` to `CORROBORATED`; GH Archive shows the flagged SHA as the `master`
+base of PR 314 before `main` existed). No new caps, regressions, accusations or crashes. Renamed-`main`: 17 `UNSUPPORTED`,
+10 `CONSISTENT`, 1 `CORROBORATED` of 28. Max extra REST calls +40 (OrzMC, the preserved-copy message cap). 8 GitHub requests.
+
+Supervisor (Claude): branch `hermes` merged into `main` as `f24c9f7` (`scan.py` `09e8232d6b8c`); full suite 66/66
+(58 offline, 8 live). Hermes retired from this project by the owner the same day; Codex and Claude continue.

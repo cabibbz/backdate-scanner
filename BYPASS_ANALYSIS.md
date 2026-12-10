@@ -242,3 +242,20 @@ Reproduction: `python -B codex_probe/round7b/arrival_padding.py` (offline, stubb
 ### N18: Moved release tag as a re-delivery anchor (Codex round 9 lead, supervisor-built) — CAUGHT since `564ede070a61`
 
 A default-branch creation whose history sits under a release published before it counts as re-delivered history. The scanner resolved the release's tag to its *current* commit but used the release's *original* publication time, and 112 of 117 recorded releases are mutable. A forger with a 2019 release creates the default branch as real history plus a merged, independently rooted backdated branch, then moves tag `v1` onto that merge: the 2019 publication vouched for the backdated commits (`CONSISTENT, NOT CONFIRMED` instead of `UNSUPPORTED`). Reproduction and controls: `claude_probe/moved_tag_check.py`. Fix: only releases GitHub marks `"immutable": true` can anchor; merged PRs still can, because GitHub fixes `merge_commit_sha` at merge time.
+
+## Part 5: Hermes round (2026-12-10), status on `09e8232d6b8c`
+
+Found by Hermes from the code, reproduced as offline probes, reviewed by Claude, priced on 118 real repos by Codex.
+
+| ID | Move | Before | Status |
+|---|---|---|---|
+| E1 | Author date backdated, committer date fresh, pushed onto a dormant repo whose root GitHub signed | `CORROBORATED` | **Caught**: author lag over 30 days caps the verdict (`claude_probe/e1_author_committer_split_check.py`) |
+| E4 | Old-dated side branch merged onto that dormant root | `CORROBORATED` | **Caught**: excused side-branch commits cap the verdict (`e4_dormant_side_branch_check.py`) |
+| E3a | Backdated history delivered by a PR merge (`pr_merge`, `merge_queue_merge`) | `CORROBORATED` | **Caught**: B7 reads those deliveries (`e3a_pr_merge_arrival_check.py`) |
+| E3b | Backdated history delivered by the force push itself | `CORROBORATED` | **Caught**: B7 reads default-ref force pushes; date-preserving copies only cap (`e3b_force_push_arrival_check.py`, `claude_filter_repo_rewrite_check.py`) |
+| E3c | 30 early pushes fill the only push page read | `CORROBORATED` | **Caught**: 5 pages read, unread windows cap, including mid-timeline (`e3c_push_log_truncation_check.py`, `claude_e3c_midstream_check.py`) |
+| R9 | Backdated push to `master` buried under 200 pushes, then renamed to `main` (attack on the first rename fix) | `CORROBORATED` | **Caught**: old ref read oldest-first (`claude_old_ref_padding_check.py`) |
+| R7 | Commit message forging another commit's graph entry (attack on a fix) | `CONSISTENT` | **Caught**: graph stream carries digits and hex only (`claude_graph_injection_check.py`) |
+| E2 | Modern code in a middle commit, bare root, fresh tip (content checks read only newest and oldest) | `UNSUPPORTED` instead of `CONTRADICTED` | Open (`hermes_probe/e2_middle_commit_content_check.py`) |
+| E5 | Rewrite-pairing evasions: empty commit before the rewrite, `git mv` path shift, 100-commit tip padding, 16 scratch deletions evicting the dangling pool | `UNSUPPORTED` instead of `CONTRADICTED` | Open (`hermes_probe/e5_rewrite_pairing_bypasses_check.py`) |
+| E6 | Decoy files crowding the 6-manifest / 4-workflow / 20-artifact caps | `UNSUPPORTED` instead of `CONTRADICTED` | Open (PROOF_RULES item 3; Codex measured only 28 of 90 eligible manifests read) |

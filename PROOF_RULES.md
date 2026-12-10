@@ -106,16 +106,19 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
 8. ~~N17 arrival-check padding~~ **fixed in round 8** (`b22bbb232191`; was: five fresh pushes
    on a dormant repo keep a backdated import out of B7's five-arrival window: `UNSUPPORTED` becomes
    `CONSISTENT, NOT CONFIRMED`). B7 reads the full graph with one git fetch; `claude_probe/arrival_padding_check.py`.
-10. **Branch renames read as stale arrivals (measured 2026-12-09):** B7 treats a default-branch rename after
-   2023-03-07 as years-old commits arriving. 28 of 56 old active repos now on `main` have such a logged
-   creation; 3 of 3 scanned were `UNSUPPORTED` for it. Data: `codex_probe/round8/rename_probe.json`. Fix in
-   round 8: history under a merged PR or release from before the creation counts as re-delivered; an issue
-   alone does not. **Still open:** a tip pushed straight to `master` after the last anchor reads as stale
-   (2 of the first 6 replayed renames). Next: read the old branch's own logged pushes. **Measured in Codex round 10:** 26 of 28 honest repos with a logged `main` creation were `UNSUPPORTED`, and an earlier server record covered the exact flagged commit in 18 of the 26 (old-ref pushes 14, PR head/base 12). Assigned to Hermes on branch `hermes`.
+10. **Branch renames read as stale arrivals (partly fixed 2026-12-10, `09e8232d6b8c`):** when the default branch is
+   created, B7 now reads the replaced ref's log oldest-first (candidates ranked: exact deletion-before = creation-after,
+   then time distance; at most two refs) and judges its deliveries at their own times. Commits observed there within
+   30 days of their date, or present before logging on a pre-2023 repo (from the ref's genuinely first logged event
+   only), count as already delivered; an unread middle gets no coverage. Measured (Codex rounds 12-13): renamed-`main`
+   `UNSUPPORTED` 26 -> 17 of 28, `pypsexec` and `EdgeGPT` now `CORROBORATED`, no regression. **Still open:** old refs
+   with more than 500 logged events (Compze), and records GitHub no longer serves.
 12. ~~Mutable release tags as anchors (N18)~~ **fixed** (`564ede070a61`): only immutable releases anchor a
    re-delivery. Cost: renames anchored only by mutable releases fall back to PR anchors or `UNSUPPORTED`.
-11. **B7 falls back to REST when the git fetch fails** (120 s timeout): truncated ranges are skipped with a
-   `no_data` entry, so a forger can inflate history to force the fallback. Consider capping the verdict.
+11. **B7 falls back to REST when the git fetch fails** (120 s timeout). Partly fixed (`09e8232d6b8c`): a refused
+   object (`not our ref`) is dropped and the fetch retried, and old-ref tips are fetched separately, so one unservable
+   object no longer costs the graph. **Still open:** a forger can still force the fallback by making the fetch time out
+   (a very large history); the fallback should then cap the verdict.
 9. ~~Archive sightings bound to the wrong repo~~ **fixed in round 8** (Codex round 7 finding): a Software Heritage visit of an earlier repo
    at the same URL counts as today's first sighting (72 to 1,186 days early in four public repos). Bind
    sightings to the numeric repo ID or to a matched revision.
@@ -123,3 +126,15 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
 **Pattern 6 (round 6 review): an exemption keyed on metadata alone.** Message and dates are written by the
 author, so "this new commit matches some old commit's metadata" says nothing about which old commit its content
 came from. Exemptions must be tied to the specific pair being compared (same commit, or content shown to match).
+
+### Hermes branch, merged 2026-12-10 (`09e8232d6b8c`)
+
+New caps (they only withhold `CORROBORATED`, never accuse): a commit whose **author** date is more than 30 days before
+its logged delivery (E1); a side-branch commit excused by the long-lived-branch exemption (E4); deliveries in an unread
+window of a truncated activity log, including truncation in the middle of the timeline (E3c); a date-preserving
+force-push copy matched by dates and message only (pattern 6). New B7 inputs: `pr_merge`, `merge_queue_merge` (E3a) and
+`force_push` (E3b) deliveries on the default ref; push log read up to 5 pages. Cost on 118 real repos (Codex round 11):
+3 of 43 `CORROBORATED` verdicts became `CONSISTENT, NOT CONFIRMED`, each verified to have the targeted shape.
+**Lesson, pattern 7: never parse forger-written text with a delimiter it can contain.** A review caught a commit that
+put `%B` (the commit message) into the ``/``-delimited rev-list stream, letting a side-branch message rewrite
+another commit's graph entry (`claude_probe/claude_graph_injection_check.py`).
