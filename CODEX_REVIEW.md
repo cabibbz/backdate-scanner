@@ -500,3 +500,19 @@ but narrow: a cleanup commit keeping one tiny file instead of an empty tree, and
 commits that puts the twin on a middle page (page 3 of 4), both still evade (`open_probe/`, verified against a control
 with the twin on page 2, which is caught). Structural follow-up: twin detection from the full git graph (`%T` tree SHAs
 are hex, safe to add to the rev-list stream) and a bounded walk to the last substantive pre-rewrite snapshot.
+
+## Round 16 (Codex closed the E5a and E5c variants, 2026-12-10)
+
+E5c: the treeless fetch now carries `%T`; removed and introduced commits are matched by tree SHA at any depth, then
+confirmed by REST messages (bounded), a backward date shift and the direction check. E5a: a bounded walk (12 snapshots)
+along parent links to the last replaced snapshot with two substantive blobs, reporting merges, unread trees and the limit
+in `no_data`. Replay: 118 repos, 551 force pushes, 732 rewrite comparisons, no verdict changed; 91 control pairs, no new
+proof; REST +72 calls total (max +22). 400 GitHub requests.
+
+Supervisor (Claude): **the full live suite caught a regression the replay did not.** `cabibbz/backdate-lab-b3-perturb`
+lost its B1-BLOB proof (`CONTRADICTED` to `UNSUPPORTED`): its old tip has five tiny files and a merge parent, so the walk
+stopped ("ambiguous at merge") and a new guard then dropped the tip comparison because no file reached 16 bytes. Narrowed
+the guard to its purpose: skip the tip only when it is a cleanup snapshot (README or empty files only); otherwise fall back
+to the pre-round-16 tip comparison. Full suite 88/88 (80 offline, 8 live), `scan.py` `e753a19c24fa`. Also found in review:
+a whitespace-perturbed twin padded past 100 commits still evades the normalized match (`open_probe/n6_deep_padding_variant.py`;
+caught at 5 and 30 padding commits, missed at 120 and 250); the forger still lands on `UNSUPPORTED` via B7.

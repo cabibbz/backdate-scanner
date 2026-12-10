@@ -30,6 +30,150 @@ if not os.environ.get("GH_TOKEN"):
 import scan
 
 
+class Round16Tests(unittest.TestCase):
+    def test_multistep_cleanup_and_incomplete_tree(self):
+        old = [_commit(str(i), "2025-01-01T00:00:00Z", tree=f"t{i}", msg="change") for i in range(5)]
+        for child, parent in zip(old, old[1:]):
+            child["parents"] = [{"sha": parent["sha"]}]
+        tiny = [{"type": "blob", "path": "README.md", "sha": "x", "size": 2}]
+        files = [dict(type="blob", path=p, sha=p, size=50) for p in ("a.py", "b.py")]
+        trees = {f"t{i}": {"tree": tiny} for i in range(4)}
+        trees["t4"] = {"tree": files}
+        with patch.object(scan, "api", lambda path: trees[path.split("/")[-1].split("?")[0]]):
+            notes = []
+            self.assertEqual(scan._substantive_snapshot("x/y", old, {}, notes), old[-1])
+            trees["t2"]["truncated"] = True
+            self.assertIsNone(scan._substantive_snapshot("x/y", old, {}, notes))
+            self.assertTrue(notes)
+
+    def test_cleanup_parent_beyond_rest_page(self):
+        tip = _commit("c", "2025-01-01T00:00:00Z", tree="tiny")
+        parent = _commit("p", "2024-12-01T00:00:00Z", tree="project")
+        tip["parents"] = [{"sha":"p"}]
+        data = {"/repos/o/r/git/trees/tiny?recursive=1":{"tree":[]},
+                "/repos/o/r/commits?sha=p&per_page=1":[parent],
+                "/repos/o/r/git/trees/project?recursive=1":{"tree":[
+                    dict(type="blob",path=p,sha=p,size=30) for p in ("a.py","b.py")]}}
+        with patch.object(scan, "api", data.get):
+            self.assertEqual(scan._substantive_snapshot("o/r", [tip], {}, []), parent)
+            data["/repos/o/r/commits?sha=p&per_page=1"] = [tip]
+            warnings = []
+            self.assertIsNone(scan._substantive_snapshot("o/r",[tip],{},warnings))
+            self.assertTrue(warnings)
+
+    def test_graph_twins_require_messages_and_removed_objects(self):
+        # Both matching objects are outside the REST pages. The shared base has the same tree.
+        a, b, base, tip, tree, other = [f"{i:040x}" for i in range(1, 7)]
+        graph = {a: (12*scan.DAY,[base],12*scan.DAY,tree), b:(2*scan.DAY,[base],2*scan.DAY,tree),
+                 base:(0,[],0,tree), tip:(13*scan.DAY,[b],13*scan.DAY,other)}
+        messages = {a:"work", b:"work"}
+        def api(path):
+            oid = path.split("/")[-1]
+            return dict(sha=oid, message=messages[oid], tree={"sha":tree})
+        with patch.object(scan, "api", api):
+            def pairs():
+                return scan._graph_twin_shifts("x/y", a, tip, graph, [], [])
+            self.assertEqual(pairs(), [(a,b,-10*scan.DAY,-10*scan.DAY)])
+            messages[b] = "different change"
+            self.assertEqual(pairs(), [])
+            graph[tip] = (13*scan.DAY,[b,a],13*scan.DAY,other)
+            messages[b] = "work"
+            self.assertEqual(pairs(), [])
+
+    def test_graph_pair_rewrite_beyond_both_rest_samples(self):
+        # Only the two event tips are on REST page one; the matching states occur under both.
+        a, b, before, after, root, tree, ta, tb, tr = [f"{i:040x}" for i in range(1, 10)]
+        epoch = int(scan.iso_ts("2018-01-01"))
+        late = epoch + 90*scan.DAY
+        graph = {root:(epoch,[],epoch,tr), a:(late,[root],late,tree), b:(epoch,[root],epoch,tree),
+                 before:(late,[a],late,ta), after:(late,[b],late,tb)}
+        old = _commit(before, "2018-04-01T00:00:00Z", ta, "old tip")
+        new = _commit(after, "2018-04-01T00:00:00Z", tb, "new tip")
+        messages = {a:"work", b:"work"}
+        reads = []
+        def api(path):
+            if "/git/commits/" in path:
+                oid = path.rsplit("/", 1)[1]
+                reads.append(oid)
+                return {"sha":oid, "tree":{"sha":tree}, "message":messages[oid]}
+            if "/commits?sha=" in path:
+                return [old] if before in path else [new]
+            return {}
+        with patch.object(scan, "api", api):
+            def run(**opts):
+                return scan.pair_rewrite("o/r", before, after, "refs/heads/main", "2018-05-01", graph=graph, **opts)
+            self.assertEqual(run()["back_comm"], [-90*scan.DAY])
+            self.assertEqual(set(reads), {a,b})
+            messages[b] = "other work"
+            self.assertFalse(run()["back_comm"])
+            messages[b] = "work"
+            reads.clear()
+            warnings = []
+            with patch.object(scan, "MAX_TWIN_MESSAGE_READS", 1):
+                self.assertFalse(run(no_data=warnings)["back_comm"])
+            self.assertLessEqual(len(reads), 1)
+            self.assertTrue(warnings)
+            self.assertFalse(run(earliest_seen={b:epoch, a:late})["back_comm"])
+
+    def test_same_tree_fresh_history_does_not_consume_confirmation_budget(self):
+        old, new, tree = [f"{i:040x}" for i in range(1, 4)]
+        graph = {old:(10*scan.DAY, [], 10*scan.DAY, tree), new:(0, [], 0, tree)}
+        tip = new
+        for i in range(20, 70):
+            oid = f"{i:040x}"
+            graph[oid] = (11*scan.DAY, [tip], 11*scan.DAY, tree)
+            tip = oid
+        def read(path):
+            sha = path.rsplit("/", 1)[1]
+            self.assertIn(sha, (old, new))
+            return {"sha":sha,"message":"project","tree":{"sha":tree}}
+        with patch.object(scan, "api", side_effect=read) as api:
+            self.assertEqual(scan._graph_twin_shifts("o/r", old, tip, graph, [], []),
+                             [(old, new, -10*scan.DAY, -10*scan.DAY)])
+            self.assertEqual(api.call_count, 2)
+
+    def test_dangling_cleanup_requires_complete_orphan_match(self):
+        date = "2025-01-01T00:00:00Z"
+        cleanup = _commit("c", date, "tiny", "cleanup")
+        parent = _commit("p", date, "prior", "old project")
+        cleanup["parents"] = [{"sha":"p"}]
+        live = _commit("n", "2018-01-01T00:00:00Z", "new", "import")
+        ev = {"ref":"refs/heads/main","activity_type":"force_push","before":"c","timestamp":"2025-01-02T00:00:00Z"}
+        contents = {"a":b"def a(): return 1234", "b":b"def b(): return 5678"}
+        def entry(path, sha, size):
+            return {"type":"blob","path":path,"sha":sha,"size":size}
+        source = [entry("a.py","a",20),entry("b.py","b",20)]
+        target = [entry("a.py","A",21),entry("b.py","B",21)]
+        trees = {"tiny":[entry("README.md","r",2)],"prior":source,"new":target}
+        def api(path):
+            if "/commits?" in path:
+                return [cleanup, parent]
+            if "/git/trees/" in path:
+                return {"tree":trees[path.split("/")[-1].split("?")[0]]}
+            if "/git/blobs/" in path:
+                oid = path.rsplit("/",1)[1]
+                raw = contents[oid.lower()] + (b" " if oid.isupper() else b"")
+                return {"content":base64.b64encode(raw).decode()}
+            return {"_orphan":True}
+        seen = {"c":scan.iso_ts("2025-01-01"),"n":scan.iso_ts("2025-01-03")}
+        with patch.object(scan, "api", api):
+            def proofs():
+                return scan.scan_dangling_pool("o/r",[ev],[live],set(),earliest_seen=seen)[0]
+            self.assertTrue(any(p.startswith("B3-NORM") for p in proofs()))
+            target.append(entry("added.py","extra",30))
+            self.assertFalse(proofs())
+
+    def test_cleanup_walk_bound_reports_missing_coverage(self):
+        old = [_commit(str(i), "2025-01-01T00:00:00Z", tree="same-tiny-tree") for i in range(4)]
+        for child, parent in zip(old, old[1:]):
+            child["parents"] = [{"sha": parent["sha"]}]
+        with patch.object(scan, "MAX_CLEANUP_SNAPSHOTS", 2), patch.object(scan, "api", return_value={"tree":[]}) as api:
+            warnings = []
+            self.assertIsNone(scan._substantive_snapshot("o/r", old, {}, warnings))
+            self.assertTrue(any("limited to 2" in w for w in warnings))
+            api.assert_called_once()
+
+
 class Round15Tests(unittest.TestCase):
     # Load the existing offline regressions from either fixture directory, including after review.
     def probe(self, stem, case, flag):
@@ -1867,6 +2011,7 @@ if __name__ == "__main__":
     args, rest = ap.parse_known_args()
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(Round16Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round15Tests))
     suite.addTests(loader.loadTestsFromTestCase(ContentSelectionTests))
     suite.addTests(loader.loadTestsFromTestCase(UnitTests))

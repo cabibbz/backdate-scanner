@@ -1,6 +1,6 @@
 """E5c variant: partial rewrite (shared old base kept) + 200 padding commits, so the backdated exact twin sits on
 page 3 of 4 of the new history, while the deep-twin search reads only page 2 and the last page.
-Run from the project root: python -B open_probe/e5c_middle_page_variant.py (Claude, 2026-12-10). Exits 1 while open."""
+Run from the project root: python -B claude_probe/e5c_middle_page_variant.py (Claude, 2026-12-10). Exits 0 when caught (fixed in Codex round 16)."""
 import datetime as dt, os, sys, urllib.parse
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, root); sys.path.insert(0, os.path.join(root, "claude_probe")); sys.dont_write_bytecode = True
 import scan

@@ -11,8 +11,8 @@ Git commit dates are written by whoever makes the commit, so any date can be fak
 
 ## Status (2026-12-10)
 
-- `scan.py` sha256 prefix `8049e0b7f622`.
-- `test_scan.py`: 81 tests (73 offline, 8 live). All 81 pass.
+- `scan.py` sha256 prefix `e753a19c24fa`.
+- `test_scan.py`: 88 tests (80 offline, 8 live). All 88 pass.
   - The offline suite (`python test_scan.py --unit-only`) also runs every script in `claude_probe/` and requires each one to exit 0.
   - The 8 live tests scan the author's specimen and lab repos, which are private, so the live tests pass only with the author's token.
 - Measured on 118 public repos chosen to be hard for it (Codex rounds 10 to 13): 0 false accusations (0 of 40 on a uniform random control, 0 to 8.81% at 95%).

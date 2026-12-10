@@ -1,5 +1,5 @@
 """E5a variant: the pre-rewrite 'cleanup' commit keeps one tiny file instead of an empty tree.
-Run from the project root: python -B open_probe/e5a_tiny_cleanup_variant.py (Claude, 2026-12-10). Exits 1 while open."""
+Run from the project root: python -B claude_probe/e5a_tiny_cleanup_variant.py (Claude, 2026-12-10). Exits 0 when caught (fixed in Codex round 16)."""
 import base64, os, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, root); sys.path.insert(0, os.path.join(root, "claude_probe")); sys.dont_write_bytecode = True
 import scan

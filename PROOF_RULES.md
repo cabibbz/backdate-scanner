@@ -148,5 +148,7 @@ another commit's graph entry (`claude_probe/claude_graph_injection_check.py`).
 
 New proof paths, each with must-fire and must-not-fire tests and no new proof on 551 replayed force pushes plus 32
 control pairs: interior content snapshots (E2), a deletion snapshot's parent (E5a), exact twins on page 2 and the last
-page of the new history (E5c), and interleaved dangling-pool tips (E5d). **Open:** both E5a and E5c read a fixed position
-in a list the forger shapes (pattern 2): `open_probe/e5a_tiny_cleanup_variant.py`, `open_probe/e5c_middle_page_variant.py`.
+page of the new history (E5c), and interleaved dangling-pool tips (E5d). Both E5a and E5c first read a fixed position in a list the forger shapes (pattern 2); Codex round 16 replaced them with
+a bounded walk to the last substantive replaced snapshot and depth-independent exact-twin matching from the full git graph
+(`%T` tree SHAs, hex only). **Open:** perturbed (normalized-match) twins are still compared only within the first 100
+new commits (`open_probe/n6_deep_padding_variant.py`).
