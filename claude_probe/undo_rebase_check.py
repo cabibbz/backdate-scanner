@@ -1,9 +1,9 @@
-"""OPEN FALSE ACCUSATION (B1, every version through dbbca6d904d0). Honest look-alike: undo a rebase. Local commits A (root), B, C were written 2024-01-01..03 (author = committer dates).
+"""False accusation (B1) in every version through dbbca6d904d0; fixed in round 21 (owner decision: exact copies only). Honest look-alike: undo a rebase. Local commits A (root), B, C were written 2024-01-01..03 (author = committer dates).
 On 2024-03-01 the user ran a rebase that rewrote B and C (rebase keeps author dates, refreshes committer dates to
 2024-03-01) and pushed B', C'. On 2024-03-02 they reset to the originals (never pushed before) and force-pushed.
 New B, C have the SAME trees, messages and author dates as B', C', and committer dates moved back ~58 days.
 Control: same, but the forger also moved the AUTHOR date back (2023-06-01).
-Run from the project root: python -B open_probe/undo_rebase_check.py   (exits 1 while open; Claude, 2026-12-11)"""
+Run from the project root: python -B claude_probe/undo_rebase_check.py (Claude, 2026-12-11)"""
 import base64, os, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, root); sys.dont_write_bytecode = True
 import scan

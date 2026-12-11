@@ -3,6 +3,7 @@ Run from the project root: python -B claude_probe/e5a_tiny_cleanup_variant.py (C
 import base64, os, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, root); sys.path.insert(0, os.path.join(root, "claude_probe")); sys.dont_write_bytecode = True
 import scan
+from test_scan import _content_note_only
 import e5_rewrite_pairing_bypasses_check as p
 def case(forger=True, keep=b"x\n"):
     repo = "x/e5a2"
@@ -42,4 +43,4 @@ def case(forger=True, keep=b"x\n"):
 f, h = case(True), case(False)
 print("E5a original probe on this scanner is the control; variant (one tiny README kept):")
 print("  forger:", f["verdict"], "| honest:", h["verdict"])
-sys.exit(0 if f["verdict"] == "CONTRADICTED" and h["verdict"] != "CONTRADICTED" else 1)
+sys.exit(0 if _content_note_only(f, "B1-NORM") and h["verdict"] != "CONTRADICTED" else 1)

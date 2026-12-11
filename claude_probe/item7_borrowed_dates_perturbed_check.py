@@ -5,14 +5,14 @@ lightly perturbed (so not an exact twin), but C1's message AND both dates. `_pre
 (message, author date, committer date), and the blob/normalized paths skip preserved copies, so the 60-day backward
 move of C2's content is never compared.
 Modes: 'norm' = every file whitespace-perturbed (only B1-NORM can see it); 'blob' = app.py perturbed, lib.py identical
-(B1-BLOB). Control: the same forger with dates one day off C1's (no alignment) must be CONTRADICTED, proving the stub
+(B1-BLOB). Control: the same forger with dates one day off C1's (no alignment) must yield a content note, showing the stub
 reaches the check. Honest twin: C2's perturbed content keeping C2's OWN dates (a date-preserving whitespace rewrite)
 must not be CONTRADICTED.
 Run from the project root: python -B claude_probe/item7_borrowed_dates_perturbed_check.py (Claude, 2026-12-11)."""
 import base64, os, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, root); sys.dont_write_bytecode = True
 import scan
-from test_scan import _commit
+from test_scan import _content_note_only, _commit
 def b64(s):
     return {"content": base64.b64encode(s).decode()}
 def run(mode, new_date):
@@ -57,9 +57,10 @@ for mode in ("norm", "blob"):
     f = run(mode, "2024-01-15T10:00:00Z")      # C1's exact dates: aligned to C1 as a "preserved copy"
     c = run(mode, "2024-01-16T10:00:00Z")      # one day off: no alignment (control)
     h = run(mode, "2024-03-15T10:00:00Z")      # C2's own dates: honest date-preserving rewrite
-    tag = lambda r: [x[:60] for x in r["contradictions"] if "BLOB" in x or "NORM" in x or "B1" in x][:1]
+    tag = lambda r: [x[:60] for x in r["contradictions"] + [n for n in r["notes"] if "not proof" in n] if "BLOB" in x or "NORM" in x or "B1" in x][:1]
     print(f"{mode}: forger (C1's dates) {f['verdict']} {tag(f)} | control (1 day off) {c['verdict']} {tag(c)} | honest {h['verdict']}")
-    if c["verdict"] != "CONTRADICTED":
+    rule = "B1-NORM" if mode == "norm" else "B1-BLOB"
+    if not _content_note_only(c, rule):
         print(f"  SETUP FAILURE ({mode}): the control is not caught, so the stub does not reach the check"); sys.exit(2)
-    ok &= f["verdict"] == "CONTRADICTED" and h["verdict"] != "CONTRADICTED"
+    ok &= _content_note_only(f, rule) and h["verdict"] != "CONTRADICTED"
 sys.exit(0 if ok else 1)

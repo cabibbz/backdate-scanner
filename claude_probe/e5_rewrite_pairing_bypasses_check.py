@@ -28,6 +28,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import scan
+from test_scan import _content_note_only
 
 Z = "0" * 40
 
@@ -256,7 +257,7 @@ if __name__ == "__main__":
     e5d_f, e5d_h = case_e5d_dangling_eviction(True), case_e5d_dangling_eviction(False)
 
     checks = [
-        ("E5a forger: empty commit before N6 force-push (must be CONTRADICTED)", e5a_f["verdict"], e5a_f["verdict"] == "CONTRADICTED"),
+        ("E5a forger: empty commit before N6 force-push (must report B1-NORM)", e5a_f["verdict"], _content_note_only(e5a_f, "B1-NORM")),
         ("E5a honest: empty commit before unrelated new project (must NOT be CONTRADICTED)", e5a_h["verdict"], e5a_h["verdict"] != "CONTRADICTED"),
         # Codex round 15: a uniform directory move with identical blobs also fits an honest restoration of an
         # older project after a 2026 copy was published, so relocation alone is not proof. Never CORROBORATED.

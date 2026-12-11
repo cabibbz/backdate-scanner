@@ -4,7 +4,7 @@ depth by tree SHA; a whitespace-perturbed twin has a different tree. Run from th
 import base64, os, sys, urllib.parse
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); K = int(sys.argv[1]) if len(sys.argv) > 1 else 120; sys.path.insert(0, root); sys.dont_write_bytecode = True
 import scan
-from test_scan import _commit
+from test_scan import _content_note_only, _commit
 def run(k, forger=True):
     repo = "attacker/ws2"
     old_sha, fake18 = "1" * 40, "2" * 40
@@ -45,6 +45,6 @@ def run(k, forger=True):
     finally:
         scan.api = o
 f, h = run(K, True), run(K, False)
-norm = [c[:80] for c in f["contradictions"] if "NORM" in c or "BLOB" in c]
+norm = [c[:80] for c in f["notes"] if c.startswith(("B1-NORM ", "B1-BLOB "))]
 print(f"K={K}: forger {f['verdict']} {norm[:1]} | honest {h['verdict']}")
-sys.exit(0 if f["verdict"] == "CONTRADICTED" and h["verdict"] != "CONTRADICTED" else 1)
+sys.exit(0 if _content_note_only(f, "B1-NORM") and h["verdict"] != "CONTRADICTED" else 1)

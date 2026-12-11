@@ -8,7 +8,7 @@ The proof dates the matched content by the replaced TIP, not by the first replac
 import base64, os, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, root); sys.dont_write_bytecode = True
 import scan
-from test_scan import _commit
+from test_scan import _content_note_only, _commit
 def run(mode, tip_changes_code):
     repo = "honest/restore"
     P1 = _commit("a" * 40, "2020-06-01T10:00:00Z", tree="t_p1", msg="work"); P1["parents"] = []
@@ -47,9 +47,9 @@ def run(mode, tip_changes_code):
 bad = 0
 for mode in ("same", "ws"):
     h, c = run(mode, False), run(mode, True)
-    tag = lambda r: [x[:60] for x in r["contradictions"]][:1]
+    tag = lambda r: [x[:60] for x in r["contradictions"] + [n for n in r["notes"] if "not proof" in n]][:1]
     print(f"{mode}: honest restore of P1 {h['verdict']} {tag(h)} | control (2026 code) {c['verdict']} {tag(c)}")
     bad += h["verdict"] == "CONTRADICTED"
-    if c["verdict"] != "CONTRADICTED":
+    if not _content_note_only(c):
         print("SETUP FAILURE: control not caught"); sys.exit(2)
 sys.exit(1 if bad else 0)

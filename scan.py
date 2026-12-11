@@ -1272,7 +1272,7 @@ def _same_tree_copies(records, aligned, originals):
             and c["commit"]["tree"]["sha"] == originals[aligned[c["sha"]]]}
 
 
-def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earliest_seen=None, earliest_present=None, no_data=None, graph=None, default_sample=(), content_store=None):
+def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earliest_seen=None, earliest_present=None, no_data=None, graph=None, default_sample=(), content_store=None, content_notes=None):
     """Roadmap #1: Global OLD_POOL vs NEW_POOL matching across ALL historical `before` SHAs
     (from branch_deletions and force_pushes across all refs) against current live branch commits.
     Simultaneously defeats cross-ref branch-swaps (N3), multi-step empty-commit laundering (N4),
@@ -1320,12 +1320,13 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
         bsha = a["before"]
         old_list = api(f"/repos/{name}/commits?sha={bsha}&per_page=30") or []
         if not old_list:
-            return [], []
+            return [], [], []
         gaps = no_data if no_data is not None else []
         history = _ReplacedHistory(name, old_list, graph, 30, gaps, content_store)
         bounds = _ancestor_bounds(old_list + deep_records, earliest_present, earliest_seen)
         local_proofs = _check_future_vs_server(old_list, bounds)
-        local_notes = []
+        local_notes = history.notes
+        matched_notes = []
 
         # If `a` is a force_push on the same ref (or a historical force-push that replaced `bsha`
         # BEFORE the current live tip arrived on GitHub, e.g. N4 2-step laundering:
@@ -1381,7 +1382,7 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
                 if direction == "exempt":
                     continue
                 if direction == "forward":
-                    dc, da = history.exact_shifts(oc["sha"], dc, da)
+                    dc, da = history.exact_shifts(oc["sha"], nc["sha"], dc, da)
                     if dc < -DAY:
                         back_comm.append(dc)
                     if da < -DAY:
@@ -1398,15 +1399,17 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
         if back_comm:
             local_proofs.append(
                 f"B3 dangling tip {bsha[:10]} (from {kind_lbl} on {ref_short} {ev_day}) matches "
-                f"{len(back_comm)} current commit(s) with identical tree & message moved {-min(back_comm)/DAY:,.0f} days earlier"
+                f"{len(back_comm)} current commit(s) with identical tree & message moved "
+                f"{'author and committer dates back' if back_auth else 'the committer date back to before its own author date'}; "
+                f"committer date is {-min(back_comm)/DAY:,.0f} days earlier"
             )
-            return local_proofs, local_notes
+            return local_proofs, local_notes, matched_notes
         if back_auth:
             local_proofs.append(
                 f"B3-AUTH dangling tip {bsha[:10]} (from {kind_lbl} on {ref_short} {ev_day}) matches "
                 f"{len(back_auth)} current commit(s) with identical tree & message moved author date {-min(back_auth)/DAY:,.0f} days earlier"
             )
-            return local_proofs, local_notes
+            return local_proofs, local_notes, matched_notes
         if unk_comm or unk_auth:
             shift_d = -min(unk_comm or unk_auth) / DAY
             cnt = len(unk_comm or unk_auth)
@@ -1415,7 +1418,7 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
                 f"{cnt} current commit(s) with identical tree & message differing by {shift_d:,.0f} days: "
                 f"rewrite, direction unknown (GitHub activity log lacks arrival order for both SHAs)"
             )
-            return local_proofs, local_notes
+            return local_proofs, local_notes, matched_notes
 
         # 2. Orphan whitespace-normalized blob check against current older commits (catches N4 + N6 combined!)
         cache = {}
@@ -1429,7 +1432,7 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
         old_tip = _rewrite_reference(name, old_list, live_commits, identical, live_shas, cache,
                                      no_data if no_data is not None else [])
         if old_tip is None:
-            return local_proofs, local_notes
+            return local_proofs, local_notes, matched_notes
         old_cd = commit_dates(old_tip)[1]
         from_ancestor = old_tip["sha"] != bsha
         # Keep the original small-project rule on its historical sample.
@@ -1454,39 +1457,26 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
                         name, old_tip["commit"]["tree"]["sha"], nc["commit"]["tree"]["sha"],
                         originals[aligned[nc["sha"]]], cache, gaps):
                     continue
-                shift = ts(nc["commit"]["committer"]["date"]) - old_cd
-                if order == "forward":
-                    origin = history.content(old_tip, nc["commit"]["tree"]["sha"], cache, m_cnt)
-                    if not origin or direction(origin[1], nc["sha"]) != "forward":
-                        continue
-                    shift = commit_dates(nc)[1] - origin[0]
-                    if shift >= -30 * DAY:
-                        continue
-                    local_proofs.append(
-                        f"B3-NORM dangling tip {bsha[:10]} (from {kind_lbl} on {ref_short} {ev_day}) is an orphan rewrite "
-                        f"matching {m_cnt}/{c_cnt} whitespace-normalized file(s) from {origin[1][:10]} in current commit {nc['sha'][:10]} dated {-shift/DAY:,.0f} days earlier"
-                    )
-                else:
-                    local_notes.append(
-                        f"B3-NORM-DIR dangling tip {bsha[:10]} (from {kind_lbl} on {ref_short} {ev_day}) matches "
-                        f"{m_cnt}/{c_cnt} whitespace-normalized file(s) in current commit {nc['sha'][:10]} differing by {-shift/DAY:,.0f} days: "
-                        f"rewrite, direction unknown (GitHub activity log lacks arrival order for both SHAs)"
-                    )
-                break
-        if not local_proofs:
+                new_ad, new_cd, _ = commit_dates(nc)
+                match = history.dated_match("B3-NORM", old_tip, nc["commit"]["tree"]["sha"], cache,
+                                            m_cnt, tot_old, nc["sha"], new_cd, new_ad, direction, 30)
+                if match:
+                    matched_notes.append(match[2])
+                    break
+        if not matched_notes:
             match = _deep_normalized_pair(name, old_list, live_tip_sha, deep_records, graph, direction, cache,
-                                          gaps, 30, history)
+                                          gaps, 30, history, "B3-NORM")
             if match:
-                original, (shift, count, total, oid) = match
-                local_proofs.append(f"B3-NORM dangling tip {bsha[:10]} ({ref_short} {ev_day}): orphan rewrite "
-                                    f"matches {count}/{total} normalized files from {original[:10]} "
-                                    f"in {oid[:10]} dated {-shift/DAY:,.0f} days earlier")
-        return local_proofs, local_notes
+                matched_notes.append(match[2])
+        return local_proofs, local_notes, matched_notes
 
     with ThreadPoolExecutor(6) as pool:
-        for lp, ln in pool.map(_check_dangling, candidates[:MAX_DANGLING_TIPS]):
+        for lp, ln, matched in pool.map(_check_dangling, candidates[:MAX_DANGLING_TIPS]):
             proofs.extend(lp)
             notes.extend(ln)
+            notes.extend(matched)
+            if content_notes is not None:
+                content_notes.extend(matched)
     return proofs, notes
 
 
@@ -1957,6 +1947,8 @@ class _ReplacedHistory:
         self.states = None
         self.loaded = False
         self.rest_trees = 0
+        self.exact_restorations = set()
+        self.notes = []
 
     def unavailable(self, reason):
         note = f"rewrite {self.old[0]['sha'][:10]}: first appearance unavailable ({reason}); proof withheld"
@@ -2026,17 +2018,39 @@ class _ReplacedHistory:
                 seen.add(sha)
         return origin
 
-    def exact_shifts(self, oid, dc, da):
+    def exact_shifts(self, oid, candidate, dc, da):
         if not self.load() or oid not in self.states:
             return 0, 0
         tree, cd, ad = self.states[oid]
+        if self.restoration(oid, cd + dc, ad + da):
+            self.exact_restorations.add((oid, candidate))
+            return 0, 0
         if self.needs_topology and tree in self.repeated:
             if tree not in self.unique_origin:
                 self.unique_origin[tree] = self.first_in_ancestry({tree})
             if self.unique_origin[tree] is None:
                 return 0, 0
         first_cd, first_ad = self.exact[tree]
-        return dc + cd - first_cd, da + ad - first_ad
+        author_shift = da + ad - first_ad
+        if author_shift >= -1:
+            # Owner decision 2026-12-11: an unchanged author date is not proof (restoring a pre-rebase original
+            # moves only the committer clock), EXCEPT a committer date moved back to more than a day before the
+            # copy's own author date: no honest workflow commits a change long before it was authored.
+            if cd + dc < ad + da - DAY:
+                return dc + cd - first_cd, 0
+            return 0, 0
+        return dc + cd - first_cd, author_shift
+
+    def restoration(self, oid, new_cd, new_ad):
+        """A refreshed committer clock can move back when a local original is restored."""
+        _, old_cd, old_ad = self.states[oid]
+        if abs(old_ad - new_ad) <= 1 and new_ad <= new_cd < old_cd:
+            note = (f"rewrite {self.old[0]['sha'][:10]}: matched {oid[:10]} keeps its author date; "
+                    "the earlier committer date is consistent with restoring a pre-rebase commit")
+            if note not in self.notes:
+                self.notes.append(note)
+            return True
+        return False
 
     def content(self, reference, candidate_tree, cache, count, raw_paths=None):
         """Earliest old committer date at which all witnessed path/content pairs coexist.
@@ -2119,26 +2133,50 @@ class _ReplacedHistory:
             matched_trees.add(t)
         return dated_origin()
 
+    def dated_match(self, rule, reference, candidate_tree, cache, count, total, candidate,
+                    new_cd, new_ad, direction, min_days, raw_paths=None):
+        if (reference["sha"], candidate) in self.exact_restorations:
+            return None
+        origin = self.content(reference, candidate_tree, cache, count, raw_paths)
+        if origin is None:
+            return None
+        old_cd, oid = origin
+        order = direction(oid, candidate)
+        shift = new_cd - old_cd
+        if order == "exempt" or shift >= -min_days * DAY:
+            return None
+        self.restoration(reference["sha"], new_cd, new_ad)
+        description = "identical file blobs" if raw_paths is not None else "whitespace-normalized files"
+        qualifier = " (delivery order unknown)" if order == "unknown" else ""
+        note = (f"{rule} {count}/{total} {description} match. First matching snapshot in replaced history "
+                f"{oid[:10]} is dated {day(old_cd)}; {candidate[:10]} is dated {day(new_cd)}, "
+                f"{-shift / DAY:,.1f} days earlier{qualifier}. Content similarity is not proof; corroboration withheld.")
+        return oid, shift, note
+
 
 def _same_blob_content(name, a, b, cache):
     if b is None:
         return False
     if a["sha"] == b["sha"]:
         return True
-    hashes = cache.setdefault(_NORM_CACHE, {})
-    def digest(e):
-        if "norm" in e:
-            return e["norm"]
-        oid = e["sha"]
-        if oid not in hashes:
-            if len(hashes) >= 2 * NORM_BLOB_MAX_FILES or (e.get("size") or 0) > NORM_BLOB_MAX_SIZE:
-                return None
-            row = api(f"/repos/{name}/git/blobs/{oid}")
-            value = base64.b64decode(row["content"]) if isinstance(row, dict) and row.get("content") else None
-            hashes[oid] = _norm_blob_hash(value) if value and b"\0" not in value else oid if value else None
-        return hashes[oid]
-    x, y = digest(a), digest(b)
+    x = _blob_content_digest(name, a, cache)
+    y = _blob_content_digest(name, b, cache)
     return x == y if x and y else None
+
+
+def _blob_content_digest(name, e, cache):
+    hashes = cache.setdefault(_NORM_CACHE, {})
+    if "norm" in e:
+        return e["norm"]
+    oid = e["sha"]
+    if oid not in hashes:
+        if len(hashes) >= 2 * NORM_BLOB_MAX_FILES or (e.get("size") or 0) > NORM_BLOB_MAX_SIZE:
+            return None
+        row = api(f"/repos/{name}/git/blobs/{oid}")
+        value = base64.b64decode(row["content"]) if isinstance(row, dict) and row.get("content") else None
+        hashes[oid] = _norm_blob_hash(value) if value and b"\0" not in value else oid if value else None
+    return hashes[oid]
+
 
 
 def _reference_closer(name, reference, candidate, original, cache, no_data):
@@ -2165,8 +2203,8 @@ def _reference_closer(name, reference, candidate, original, cache, no_data):
     return advantage > 0
 
 
-def _deep_normalized_pair(name, old, after, records, graph, direction, cache, no_data, old_page_size, history):
-    """Search distinct, date-qualified trees. Only a full orphan content match can promote."""
+def _deep_normalized_pair(name, old, after, records, graph, direction, cache, no_data, old_page_size, history, rule):
+    """Search distinct, date-qualified trees. Report full orphan content matches as notes."""
     graph = _pair_graph(graph, old, records)
     before = old[0]["sha"]
     live = _reachable(graph, after)
@@ -2274,9 +2312,11 @@ def _deep_normalized_pair(name, old, after, records, graph, direction, cache, no
         ordered = sorted(family, key=lambda s: (any(k in by_time for k in nearby_buckets(s)), _content_sample_key(s)))
         for sha in ordered[:MAX_TWIN_MESSAGE_READS]:
             if distinct_from_originals(sha) and compare_ancestry(name, sha, before) == "orphan":
-                origin = history.content(reference, tree, cache, matched)
-                if origin and entries[sha][0] < origin[0] - 30 * DAY and direction(origin[1], sha) == "forward":
-                    return origin[1], (entries[sha][0] - origin[0], matched, total, sha)
+                cd, ad, _ = entries[sha]
+                match = history.dated_match(rule, reference, tree, cache, matched, total, sha, cd, ad, direction, 30)
+                if match:
+                    origin, shift, note = match
+                    return origin, (shift, matched, total, sha), note
         if len(family) > MAX_TWIN_MESSAGE_READS:
             no_data.append(f"rewrite {before[:10]}: read {MAX_TWIN_MESSAGE_READS} of {len(family)} candidate states for tree {tree[:10]}")
     if not over_git and len(ranked) > MAX_NORMALIZED_TREES:
@@ -2456,7 +2496,7 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
             if ancestry not in ("diverged", "behind", "orphan"):
                 direction = "unknown"
         if direction == "forward":
-            dc, da = history.exact_shifts(osha, dc, da)
+            dc, da = history.exact_shifts(osha, nsha, dc, da)
             if dc < -DAY:
                 comm_shifts.append(dc)
             if da < -DAY:
@@ -2476,6 +2516,8 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
     old_shas = {o["sha"] for o in old}
     blob_back = []
     norm_back = []
+    content_notes = []
+    tag = "B1" if kind == "force_push" else "B2"
     dir_unknown_notes = []
     if unk_comm or unk_auth:
         shift_d = -min(unk_comm or unk_auth) / DAY
@@ -2534,6 +2576,14 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
                             and ts(nc["commit"]["committer"]["date"]) < old_cd - 30 * DAY
                             and compare_ancestry(name, nc["sha"], before_sha) == "orphan"):
                         relocated = nc
+                        # The prefix mapping verified every old path and byte. Date that
+                        # matched set in the original namespace before applying a cap.
+                        new_ad, new_cd, _ = commit_dates(nc)
+                        match = history.dated_match(tag + "-BLOB directory relocation", old_tip, old_tree,
+                                                    cache, len(old_blobs), len(old_blobs), nc["sha"],
+                                                    new_cd, new_ad, direction, 30, old_blobs)
+                        if match:
+                            content_notes.append(match[2])
                     if complete_match is not None and complete_match[0] != complete_match[2]:
                         continue
                     if len(overlap) >= BLOB_OVERLAP_MIN_FILES and (len(overlap) / len(old_blobs)) >= BLOB_OVERLAP_RATIO:
@@ -2551,20 +2601,15 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
                                             continue
                                 if nc["sha"] in aligned and (not orphan_rewrite or not supports_reference(nc)):
                                     continue
-                                if blob_direction(nc) == "unknown":
-                                    dir_unknown_notes.append(
-                                        f"B1-BLOB-DIR {ref.split('/')[-1]} ({kind} {event_time[:10]}): old tip {before_sha[:10]} shares "
-                                        f"{len(overlap)}/{len(old_blobs)} file blobs with {nc['sha'][:10]} differing by {-shift/DAY:,.0f} days: "
-                                        f"rewrite, direction unknown"
-                                    )
-                                else:
-                                    if orphan_rewrite and shift < -30 * DAY:
-                                        origin = history.content(old_tip, nt, cache, len(overlap), overlap)
-                                        if not origin or nc_cd >= origin[0] - 30 * DAY or direction(origin[1], nc["sha"]) != "forward":
-                                            continue
-                                        shift, content_before = nc_cd - origin[0], origin[1]
+                                match = history.dated_match(tag + "-BLOB", old_tip, nt, cache, len(overlap),
+                                                            len(old_blobs), nc["sha"], nc_cd, commit_dates(nc)[0],
+                                                            direction, 1,
+                                                            overlap)
+                                if match:
+                                    content_before, shift, note = match
+                                    content_notes.append(note)
                                     blob_back.append((shift, len(overlap), len(old_blobs), nc["sha"], orphan_rewrite))
-                                break
+                                    break
             # Roadmap #2 (N6): whitespace-normalized check strictly on confirmed 'orphan' rewrites shifted >30d back.
             if not blob_back and not dir_unknown_notes:
                 for nc in older_cands[:3]:
@@ -2582,24 +2627,20 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
                     if c_cnt >= 1 and m_cnt == c_cnt and (c_cnt / max(1, tot_old)) >= BLOB_OVERLAP_RATIO:
                         if not supports_reference(nc):
                             continue
-                        if blob_direction(nc) == "unknown":
-                            dir_unknown_notes.append(
-                                f"B1-NORM-DIR {ref.split('/')[-1]} ({kind} {event_time[:10]}): old tip {before_sha[:10]} matches "
-                                f"{m_cnt}/{c_cnt} whitespace-normalized file(s) in {nc['sha'][:10]} differing by {-shift/DAY:,.0f} days: "
-                                f"rewrite, direction unknown"
-                            )
-                        else:
-                            origin = history.content(old_tip, nc["commit"]["tree"]["sha"], cache, m_cnt)
-                            if not origin or nc_cd >= origin[0] - 30 * DAY or direction(origin[1], nc["sha"]) != "forward":
-                                continue
-                            shift, content_before = nc_cd - origin[0], origin[1]
+                        match = history.dated_match(tag + "-NORM", old_tip, nc["commit"]["tree"]["sha"],
+                                                    cache, m_cnt, tot_old, nc["sha"], nc_cd, commit_dates(nc)[0],
+                                                    direction, 30)
+                        if match:
+                            content_before, shift, note = match
+                            content_notes.append(note)
                             norm_back.append((shift, m_cnt, c_cnt, nc["sha"]))
-                        break
+                            break
 
         if not norm_back and not any(row[4] and row[0] < -30 * DAY for row in blob_back):
-            match = _deep_normalized_pair(name, old, after_sha, new + extra, graph, direction, cache, no_data, PAIR_DEPTH, history)
+            match = _deep_normalized_pair(name, old, after_sha, new + extra, graph, direction, cache, no_data, PAIR_DEPTH, history, tag + "-NORM")
             if match:
-                content_before, row = match
+                content_before, row, note = match
+                content_notes.append(note)
                 blob_back.clear()  # A weaker overlap note must not mask a confirmed full match.
                 norm_back.append(row)
 
@@ -2635,7 +2676,8 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
         "content_before": content_before,
         "relocated": relocated,
         "c17_proofs": c17_proofs,
-        "dir_unknown_notes": dir_unknown_notes,
+        "dir_unknown_notes": dir_unknown_notes + history.notes,
+        "content_notes": content_notes,
         "tip_age": max(tip_age, oldest_intro_age),
         "stale": stale,
     }
@@ -4134,11 +4176,13 @@ def scan(name, check_external=True, use_clone=False):
         )
 
     relocated_targets = []
+    content_notes = []
     for r in res:
         if r.get("relocated"):
             moved = r["relocated"]
             relocated_targets.append(moved)
-            out["notes"].append(f"directory relocation: {r['before'][:10]} and {moved['sha'][:10]} share relocated project content; original date unresolved")
+            if not any("directory relocation" in note for note in r["content_notes"]):
+                out["notes"].append(f"directory relocation: {r['before'][:10]} and {moved['sha'][:10]} share relocated project content; original date unresolved")
         tag = "B1" if r["kind"] == "force_push" else "B2"
         verb = "force-pushed" if r["kind"] == "force_push" else "deleted & recreated"
         ref_short = r["ref"].split("/")[-1]
@@ -4148,6 +4192,7 @@ def scan(name, check_external=True, use_clone=False):
             uniform = max(r["back_comm"]) - min(r["back_comm"]) < 60
             out["contradictions"].append(
                 f"{tag} {ref_short} {verb} {r['time'][:10]}: {len(r['back_comm'])} commit(s) with identical tree & message moved "
+                f"{'author and committer dates back' if r['back_auth'] else 'the committer date back to before its own author date'}; committer date is "
                 f"{-min(r['back_comm'])/DAY:,.0f} days earlier{' (uniform shift)' if uniform and len(r['back_comm']) > 1 else ''}; old tip {r['before'][:10]} still served"
             )
         elif r["back_auth"]:
@@ -4156,25 +4201,12 @@ def scan(name, check_external=True, use_clone=False):
                 f"{tag}-AUTH {ref_short} {verb} {r['time'][:10]}: {len(r['back_auth'])} commit(s) with identical tree & message moved author date "
                 f"{-min(r['back_auth'])/DAY:,.0f} days earlier{' (uniform shift)' if uniform and len(r['back_auth']) > 1 else ''}; old tip {r['before'][:10]} still served"
             )
-        elif r["blob_back"]:
-            shift, ov, tot, nsha, orphan_rewrite = r["blob_back"][0]
-            if orphan_rewrite and (-shift > 30 * DAY):
-                out["contradictions"].append(
-                    f"{tag}-BLOB {ref_short} {verb} {r['time'][:10]}: orphan rewrite (no common ancestor) — new commit {nsha[:10]} shares {ov}/{tot} file blobs with the replaced snapshot and is dated {-shift/DAY:,.0f} days before their first matched content in {r['content_before'][:10]}"
-                )
-            else:
-                out["notes"].append(
-                    f"B6-BLOB {ref_short} {verb} {r['time'][:10]}: replaced snapshot {r['before'][:10]} shares {ov}/{tot} file blobs with new commit {nsha[:10]} dated {-shift/DAY:,.0f} days earlier (could be perturbed rewrite or branch rebase onto an older upstream base)"
-                )
-        elif r.get("norm_back"):
-            shift, m_cnt, c_cnt, nsha = r["norm_back"][0]
-            out["contradictions"].append(
-                f"{tag}-NORM {ref_short} {verb} {r['time'][:10]}: orphan rewrite (no common ancestor) — old commit {r['content_before'][:10]} matches {m_cnt}/{c_cnt} whitespace-normalized file(s) in new commit {nsha[:10]} dated {-shift/DAY:,.0f} days earlier"
-            )
-        elif r["stale"]:
+        elif r["stale"] and not r["content_notes"]:
             out["notes"].append(
                 f"B6 {ref_short} {verb} {r['time'][:10]} delivered commit(s) {r['tip_age']/DAY:,.0f} days old, no twin matched within {PAIR_DEPTH} commits"
             )
+
+        content_notes.extend(r["content_notes"])
 
     # ---- Roadmap #1: Global dangling-commit pool (OLD_POOL vs NEW_POOL) ----
     # Pairs historical replaced/deleted `before` SHAs across all refs (including cross-ref
@@ -4195,16 +4227,17 @@ def scan(name, check_external=True, use_clone=False):
     dangling_pool = [e for pair in itertools.zip_longest(eligible_events(raw_default), eligible_events(cross_ref_dels))
                      for e in pair if e is not None]
     dangling_pool.extend(fps[MAX_FORCE_PUSHES:])
+    out["notes"].extend(content_notes)
     if not out["contradictions"] and dangling_pool:
         b3_proofs, b3_notes = scan_dangling_pool(
             name, dangling_pool, newest, existing_shas=reachable_sample,
-            earliest_seen=earliest_seen, earliest_present=rewrite_bounds, no_data=out["no_data"], graph=rewrite_graph, default_sample=sample, content_store=content_store,
+            earliest_seen=earliest_seen, earliest_present=rewrite_bounds, no_data=out["no_data"], graph=rewrite_graph, default_sample=sample, content_store=content_store, content_notes=content_notes,
         )
         out["contradictions"].extend(b3_proofs)
         out["notes"].extend(b3_notes)
 
     stale_arrival_detected = bool(stale_note)
-    corroboration_capped = bool(b7_cap_note)
+    corroboration_capped = bool(b7_cap_note or content_notes)
     if stale_note:
         out["notes"].append(stale_note)
 
@@ -4345,7 +4378,7 @@ def scan(name, check_external=True, use_clone=False):
     # Two-sided (Codex round 3 #6): a claim more than a day AFTER GitHub's own record is not corroborated
     # by it (nilo06/ito: dated 2027-02-14, branch created 2026-03-10, shown as "within 0 days").
     # Also withhold CORROBORATED when B7 saw a >30d author-date lag, excused a side-branch commit, or
-    # hit a truncated delivery gap (E1/E4/E3c).
+    # hit a truncated delivery gap (E1/E4/E3c), or a dated content-only rewrite matched.
     would_corroborate = bool(
         anchors and max(repo_gap, fork_gap) <= 1.0 and -DAY <= (anchors[0] - claimed_first) <= 30 * DAY
     )
@@ -4366,7 +4399,7 @@ def scan(name, check_external=True, use_clone=False):
         out["verdict"] = "CONSISTENT, NOT CONFIRMED"
         # Round 3 review #1 & #2: append the cap note only when it actually changed the verdict from
         # CORROBORATED, and keep the repo-gap explanation whenever repo_gap > 1.0.
-        if would_corroborate and corroboration_capped:
+        if would_corroborate and b7_cap_note:
             out["notes"].append(b7_cap_note)
         if repo_gap > 1.0:
             out["notes"].append(

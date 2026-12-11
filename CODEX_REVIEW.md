@@ -579,3 +579,26 @@ Supervisor (Claude): the first-appearance walk is safe by construction (it withh
 or not read). `claude_probe/stale_tip_restore_check.py` passes on REST and over git (added to
 `claude_probe/n6_git_content_check.py`); its control (2026 code under a 2020 date) stays `CONTRADICTED`. The lodash case
 is the remaining false accusation and the next round. Full suite 109/109 (101 offline, 8 live), `scan.py` `dbbca6d904d0`.
+
+## Round 20 (Codex narrowed rewrite proofs, 2026-12-11; superseded by round 21)
+
+Committer-only exact shifts within the restore window became notes, and content proofs required two substantive files
+edited inside the replaced history. Fixed the undo-rebase and squash cases, but cost 12 offline tests and 8 probe
+scripts, moved `backdate-lab-b3-perturb` to `UNSUPPORTED`, and still accused an honest restore of lodash files kept under
+`src/` (bytes verified against npm releases 4.0.0 and 4.17.15). 292 GitHub requests.
+
+## Round 21 (owner decision: exact copies only, 2026-12-11)
+
+The owner chose, among three options, that history rewrites prove only exact copies. Codex demoted every content-only
+match to a dated note that withholds `CORROBORATED`, removed the two-edit machinery, kept first-appearance dating, git
+transport and the content-tied preserved-copy rule, and updated the positive expectations of 8 `claude_probe` scripts,
+3 `open_probe` scripts and the affected tests (every honest assertion kept; ledger in `codex_probe/round21/expectations.md`).
+Replay: 118 repos and 91 controls, no verdict changed. 187 GitHub requests, 550 MiB git transport.
+
+Supervisor (Claude): Codex applied "author date moved back" literally, which also dropped `backdate-lab-b4-flood`
+(committer moved to 2018, eight years before its unchanged 2026 author date) and one B1 assertion in
+`backdate-lab-b2-author-only`, and left that case with neither proof nor note. My option summary to the owner had said
+only b3 would change; corrected, the owner decided that a committer date moved to more than a day before the copy's own
+author date stays proof. Implemented in `_ReplacedHistory.exact_shifts` with message wording that says which date
+moved, plus `Round20Tests.test_committer_long_before_its_own_author_stays_proof` (fails on `4d7ed32c7505`). Both live lab
+tests pass as originally written.

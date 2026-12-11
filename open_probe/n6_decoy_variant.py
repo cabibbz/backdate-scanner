@@ -9,7 +9,7 @@ import base64, os, sys, urllib.parse
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); K = int(sys.argv[1]) if len(sys.argv) > 1 else 250; D = int(sys.argv[2]) if len(sys.argv) > 2 else 40
 sys.path.insert(0, root); sys.dont_write_bytecode = True
 import scan
-from test_scan import _commit
+from test_scan import _content_note_only, _commit
 def run(k, d, forger=True):
     repo = "attacker/ws3"
     old_sha, fake18 = "1" * 40, "2" * 40
@@ -62,6 +62,6 @@ def run(k, d, forger=True):
     finally:
         scan.api = o
 f, h = run(K, D, True), run(K, D, False)
-norm = [c[:70] for c in f["contradictions"] if "NORM" in c or "BLOB" in c]
+norm = [c[:70] for c in f["notes"] if c.startswith(("B1-NORM ", "B1-BLOB "))]
 print(f"K={K} D={D}: forger {f['verdict']} {norm[:1]} | honest {h['verdict']}")
-sys.exit(0 if f["verdict"] == "CONTRADICTED" and h["verdict"] != "CONTRADICTED" else 1)
+sys.exit(0 if _content_note_only(f, "B1-NORM") and h["verdict"] != "CONTRADICTED" else 1)

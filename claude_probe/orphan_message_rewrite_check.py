@@ -6,7 +6,7 @@ Run from the project root: python -B claude_probe/orphan_message_rewrite_check.p
 import base64, os, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, root); sys.dont_write_bytecode = True
 import scan
-from test_scan import _commit
+from test_scan import _content_note_only, _commit
 def run(tip_moved):
     repo = "honest/msgfix"
     A = _commit("a" * 40, "2024-01-01T10:00:00Z", tree="t_a", msg="init"); A["parents"] = []
@@ -36,8 +36,8 @@ def run(tip_moved):
     try: return scan.scan(repo, check_external=False)
     finally: scan.api = o
 h, c = run(False), run(True)
-tag = lambda r: [x[:90] for x in r["contradictions"]][:2]
+tag = lambda r: [x[:90] for x in r["contradictions"] + [n for n in r["notes"] if "not proof" in n]][:2]
 print(f"honest message rewrite {h['verdict']} {tag(h)}\n   control (B's content moved to 2024-01-20) {c['verdict']} {tag(c)}")
-if c["verdict"] != "CONTRADICTED":
+if not _content_note_only(c):
     print("SETUP FAILURE: the control is not caught, so the stub does not reach the blob check"); sys.exit(2)
 sys.exit(1 if h["verdict"] == "CONTRADICTED" else 0)

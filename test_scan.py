@@ -30,6 +30,14 @@ if not os.environ.get("GH_TOKEN"):
 import scan
 
 
+def _content_note_only(result, *rules):
+    """A planted content-only rewrite must be reported and cap the verdict."""
+    rules = rules or ("B1-BLOB", "B1-NORM", "B2-BLOB", "B2-NORM", "B3-NORM")
+    return (result["verdict"] in ("UNSUPPORTED", "CONSISTENT, NOT CONFIRMED")
+            and not result.get("contradictions", result.get("proofs"))
+            and any(n.partition(" ")[0] in rules and "not proof" in n for n in result["notes"]))
+
+
 class _RewriteFixture:
     """Canonical Git objects and a depth-one pack for offline upload-pack tests."""
     def __init__(self):
@@ -91,6 +99,207 @@ class _RewriteFixture:
             raw.extend(zlib.compress(body))
         self.calls.append((trees_only, len(wants)))
         return raw + hashlib.sha1(raw).digest()
+
+
+class Round21Tests(unittest.TestCase):
+    def scan_topic(self, case):
+        # The first main commit arrived contemporaneously. Only the topic ref is
+        # rewritten so B7 cannot independently account for a lower verdict.
+        anchor_date = "2018-01-05T12:00:00Z"
+        new_date = "2020-01-01T12:00:00Z"
+        old_date = "2024-01-01T12:00:00Z"
+        anchor = _commit("anchor", anchor_date, "initial", "start")
+        old = _commit("old", old_date, "project", "project snapshot")
+        new = _commit("new", new_date, "project", "different message" if case == "content" else "project snapshot")
+        if case == "restoration":
+            old["commit"]["author"]["date"] = new_date
+        for commit in (anchor, old, new):
+            commit["parents"] = []
+        created = dict(id=1, activity_type="branch_creation", before="0"*40, after="anchor",
+                       ref="refs/heads/main", timestamp=anchor_date)
+        pushed = dict(id=2, activity_type="force_push", before="old", after="new",
+                      ref="refs/heads/topic", timestamp="2024-02-01T12:00:00Z")
+        events = [created]
+        main = [anchor]
+        if case == "dangling":
+            # The topic was deleted. Its normalized twin is now reachable from
+            # main, which also retains the contemporaneously observed root.
+            new["parents"] = [{"sha": "anchor"}]
+            new["commit"]["message"] = "import project"
+            main = [new, anchor]
+            events.insert(0, dict(pushed, activity_type="branch_deletion", after="0"*40))
+        elif case == "swap":
+            new["commit"]["message"] = "recreated topic"
+            events.extend([dict(pushed, activity_type="branch_deletion", after="0"*40),
+                           dict(pushed, id=3, activity_type="branch_creation", before="0"*40,
+                                timestamp="2024-02-02T12:00:00Z")])
+        elif case != "unmodified":
+            events.insert(0, pushed)
+
+        def api(path, headers=False, **kwargs):
+            route = path.partition("/repos/test/round21")[2]
+            result = []
+            if not route:
+                result = dict(created_at=anchor_date, default_branch="main", private=False, fork=False)
+            elif route.startswith("/commits?"):
+                pin = scan.urllib.parse.parse_qs(route.partition("?")[2]).get("sha", [None])[0]
+                result = main if pin is None or pin == "new" and case == "dangling" else [{"anchor":anchor, "old":old, "new":new}[pin]]
+            elif route.startswith("/activity?"):
+                query = scan.urllib.parse.parse_qs(route.partition("?")[2])
+                result = [e for e in events
+                          if e["activity_type"] in query.get("activity_type", [e["activity_type"]])
+                          and e["ref"].split("/")[-1] in [r.split("/")[-1] for r in query.get("ref", [e["ref"]])]]
+            elif route.startswith("/git/trees/"):
+                result = {"tree": [dict(type="blob", path="app.py", sha="blob", size=24)]
+                          if "/project?" in route else []}
+            elif route.startswith("/compare/"):
+                result = {"_orphan": True}
+            return (result, {}) if headers else result
+        with patch.object(scan, "api", api):
+            return scan.scan("test/round21", check_external=False)
+
+    def test_content_note_caps_an_otherwise_corroborated_repository(self):
+        self.assertEqual(self.scan_topic("unmodified")["verdict"], "CORROBORATED")
+        r = self.scan_topic("content")
+        self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED", r)
+        self.assertTrue(_content_note_only(r, "B1-BLOB"), r)
+        note = next(n for n in r["notes"] if n.startswith("B1-BLOB "))
+        for text in ("1/1", "2024-01-01", "2020-01-01", "1,461.0 days earlier"):
+            self.assertIn(text, note)
+
+    def test_dangling_and_branch_swap_notes_each_cap_corroboration(self):
+        for case, rule in (("swap", "B2-BLOB"), ("dangling", "B3-NORM")):
+            with self.subTest(case=case):
+                r = self.scan_topic(case)
+                self.assertTrue(_content_note_only(r, rule), r)
+                self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED")
+                self.assertFalse(any(n.startswith("B1-") or "B7" in n for n in r["notes"]), r)
+
+    def test_exact_twin_with_backward_author_date(self):
+        r = self.scan_topic("exact")
+        self.assertEqual(r["verdict"], "CONTRADICTED", r)
+        self.assertTrue(any(c.startswith("B1 ") for c in r["contradictions"]))
+
+    def test_exact_twin_with_restored_committer_date(self):
+        r = self.scan_topic("restoration")
+        self.assertFalse(r["contradictions"])
+        self.assertTrue(any("restoring a pre-rebase commit" in n for n in r["notes"]), r)
+        self.assertFalse(any(n.startswith("B1-BLOB ") for n in r["notes"]))
+
+
+class Round20Tests(unittest.TestCase):
+    @staticmethod
+    def edited_history(*, exact=False, whitespace=False, deep=False, new_author="2024-01-10",
+                       original_author="2024-01-10", new_committer="2024-01-11", common_parent=False, author_offset=0):
+        """Two files genuinely edited after a root. Only the clocks and the rewrite topology vary."""
+        draft = {"a.py": b"def alpha():\n    return 'original code'\n",
+                 "b.py": b"def beta():\n    return 'original utility'\n"}
+        final = {p: body.replace(b"original",b"revised") for p,body in draft.items()}
+        trees = {"base":draft,"edited":final,"restored":{p:b.replace(b"\n",b"\r\n") for p,b in final.items()}}
+        bodies = {}
+        def commit(s,date,tree,message,parents=()):
+            return dict(_commit(s,date+"T00:00:00Z",tree,message),parents=[{"sha":p} for p in parents])
+        root=commit("root","2023-01-01","base","base")
+        before=commit("before","2024-05-01","edited","publish",["root"])
+        before["commit"]["author"]["date"]=original_author+"T00:00:00Z"
+        twin=commit("restore",new_committer,"restored" if whitespace else "edited",
+                    "publish" if exact else "restore", ["root"] if common_parent else [])
+        twin["commit"]["author"]["date"]=(dt.datetime.fromisoformat(new_author) + dt.timedelta(seconds=author_offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        after=commit("head","2026-01-01","base","later",["restore"]) if deep else twin
+        graph=scan._rest_commit_graph([root,before,twin,after])
+        def api(path,headers=False,token=None):
+            if "/commits?sha=" in path:
+                return [before,root] if "sha=before&" in path else [after]
+            if "/git/commits/restore" in path:
+                return {"sha":"restore","message":twin["commit"]["message"],"tree":twin["commit"]["tree"]}
+            if "/git/trees/" in path:
+                fs=trees[path.rsplit("/",1)[1].split("?")[0]]
+                rows=[]
+                for p,b in fs.items():
+                    oid=hashlib.sha1(b).hexdigest()
+                    bodies[oid]=b
+                    rows.append(dict(type="blob",path=p,sha=oid,size=len(b)))
+                return {"tree":rows}
+            if "/git/blobs/" in path:
+                return {"content":base64.b64encode(bodies[path.rsplit("/",1)[1]]).decode()}
+            return ({"status":"diverged"} if common_parent else {"_orphan":True}) if "/compare/" in path else []
+        ev=dict(activity_type="force_push",before="before",after=after["sha"],ref="refs/heads/main",
+                timestamp="2026-03-01T00:00:00Z")
+        seen={"before":scan.iso_ts("2024-05-02"),after["sha"]:scan.iso_ts("2026-03-02")}
+        gaps=[]
+        with patch.object(scan,"api",api):
+            pair=scan.pair_rewrite("o/r","before",after["sha"],ev["ref"],ev["timestamp"],
+                                   earliest_seen=seen,graph=graph,no_data=gaps)
+            proofs,notes=scan.scan_dangling_pool("o/r",[ev],[after],set(),earliest_seen=seen,graph=graph,no_data=gaps)
+        return pair,proofs,notes,gaps
+
+    def test_pre_rebase_author_clock_on_all_pairing_routes(self):
+        for exact,ws,deep in ((True,False,False),(False,False,False),(False,True,False),
+                              (False,True,True),(True,False,True)):
+            for author,fire in (("2024-01-10",False),("2023-12-10",True)):
+                with self.subTest(exact=exact,ws=ws,deep=deep,author=author):
+                    pair,pool,notes,_=self.edited_history(exact=exact,whitespace=ws,deep=deep,new_author=author)
+                    hard=pair["back_comm"] or pair["back_auth"]
+                    self.assertEqual(bool(hard),exact and fire)
+                    self.assertEqual(bool(pool),exact and fire and not deep)
+                    if deep and exact and fire:
+                        # The live page lacks the twin. B3 only verified normalized content.
+                        self.assertTrue(any(n.startswith("B3-NORM ") for n in notes))
+                    if not exact and fire:
+                        self.assertTrue(pair["content_notes"])
+                        self.assertTrue(any(n.startswith("B3-NORM ") for n in notes))
+                    if not fire:
+                        self.assertTrue(any("author date" in n for n in pair["dir_unknown_notes"]))
+                        self.assertTrue(any("author date" in n for n in notes))
+
+    def test_earlier_than_author_is_not_an_undo(self):
+        for day in ("2024-01-09", "2024-01-10"):
+            pair,pool,_,_=self.edited_history(exact=True,new_committer=day)
+            self.assertFalse(pair["back_comm"] or pair["back_auth"] or pool)
+            self.assertEqual(any("pre-rebase" in n for n in pair["dir_unknown_notes"]), day == "2024-01-10")
+
+    def test_committer_long_before_its_own_author_stays_proof(self):
+        # Owner decision 2026-12-11: an exact copy whose committer date moved back to more than a day before its
+        # own unchanged author date is still proof (backdate-lab-b4-flood); undoing a rebase never does that.
+        pair,pool,_,_=self.edited_history(exact=True,new_committer="2018-05-01")
+        self.assertTrue(pair["back_comm"])
+        self.assertFalse(pair["back_auth"])
+        self.assertTrue(any(p.startswith("B3 ") and "before its own author date" in p for p in pool), pool)
+
+    def test_author_tolerance_and_author_only_rewrite(self):
+        for seconds in (-1, 1, 2):
+            pair,pool,_,_=self.edited_history(exact=True,author_offset=seconds)
+            self.assertFalse(pair["back_comm"] or pair["back_auth"] or pool)
+        pair,pool,_,_=self.edited_history(exact=True,new_committer="2024-05-01",new_author="2023-06-01")
+        self.assertFalse(pair["back_comm"])
+        self.assertTrue(pair["back_auth"])
+        self.assertTrue(any(p.startswith("B3-AUTH") for p in pool))
+
+    def test_two_dated_edits_even_when_first_appearances_differ(self):
+        a,b=b"def first(): return 'new application logic'\n",b"def second(): return 'new library logic'\n"
+        old_a,old_b=b"def first(): return 'old application logic'\n",b"def second(): return 'old library logic'\n"
+        states=[("2019-01-01","",{}),("2024-03-01","",{}),("2024-05-01","",{})]
+        tip={"a":a,"b":b}
+        for date in ("2024-01-01", "2024-03-15"):
+            for deep in (True,False):
+                pair,pool,_=Round19Tests.restore(states,date,deep=deep,
+                    files=[{"a":old_a,"b":old_b},{"a":a,"b":old_b},tip,tip])
+                self.assertFalse(pair["back_comm"] or pair["back_auth"] or pool)
+                self.assertEqual(pair["content_before"], "old2")
+                self.assertTrue(any("2024-05-01" in n and date in n for n in pair["content_notes"]))
+
+    def test_additions_renames_readds_and_bulk_imports(self):
+        tip={"a.py":b"def alpha(): return 'first substantive result'",
+             "b.py":b"def beta(): return 'other substantive result'"}
+        draft={p:b.replace(b"result",b"draft") for p,b in tip.items()}
+        cases=[([{}],tip),([{"old/"+p:b for p,b in tip.items()}],tip),([draft,{}],tip),
+               ([{"a.py":tip["b.py"], "b.py":tip["a.py"]}],tip),
+               ([draft],dict(tip,**{str(i):b"newly imported project file" for i in range(3)})),
+               ([{"a.py":draft["a.py"]}],tip)]
+        for prefix,after in cases:
+            states=[(f"{2018+i}-01-01","",{}) for i in range(len(prefix))]+[("2026-01-01","",{})]
+            pair,pool,_=Round19Tests.restore(states,files=[*prefix,after,after])
+            self.assertFalse(pair["back_comm"] or pair["back_auth"] or pool)
 
 
 class Round19Tests(unittest.TestCase):
@@ -161,9 +370,9 @@ class Round19Tests(unittest.TestCase):
         with patch.object(scan, "api", api):
             pair = scan.pair_rewrite("o/r", before["sha"], head["sha"], event["ref"], events,
                                      earliest_seen=observed, graph=graph, no_data=notes)
-            pool, _ = scan.scan_dangling_pool("o/r", [event], [head], set(), earliest_seen=observed,
+            pool, dangling_notes = scan.scan_dangling_pool("o/r", [event], [head], set(), earliest_seen=observed,
                                               graph=graph, no_data=notes)
-        return pair, pool, notes
+        return pair, pool, notes + dangling_notes
 
     def test_old_content_restored_after_cleanup_revert_or_deletion(self):
         for middle in ("A","B",""):
@@ -181,7 +390,8 @@ class Round19Tests(unittest.TestCase):
             pair, pool, notes = self.restore(states, deep=deep)
             self.assertEqual(pair["content_before"],"old1")
             self.assertEqual(pair["norm_back"][0][0],scan.iso_ts("2020-06-15")-scan.iso_ts("2024-02-01"))
-            self.assertTrue(any("old1" in proof for proof in pool), pool)
+            self.assertFalse(pool)
+            self.assertTrue(any(n.startswith("B3-NORM ") and "old1" in n for n in notes), notes)
 
     def test_unread_old_tree_or_missing_parent_withholds_proof(self):
         states = [("2020-06-01","B",{}),("2026-11-01","A",{})]
@@ -197,7 +407,9 @@ class Round19Tests(unittest.TestCase):
             for exact in (False,True):
                 pair, pool, notes = self.restore(states,"2018-06-01",merge="siblings",exact=exact)
                 self.assertEqual(bool(pair["back_comm"] or pair["norm_back"] or pair["blob_back"]), fire)
-                self.assertEqual(bool(pool),fire)
+                self.assertEqual(bool(pool),fire and exact)
+                if not exact:
+                    self.assertEqual(bool(pair["content_notes"]), fire)
                 if not fire:
                     self.assertTrue(any("independent introductions" in n for n in notes), notes)
 
@@ -220,7 +432,8 @@ class Round19Tests(unittest.TestCase):
         for contents, proves in ((backup,False),(later,True)):
             pair, pool, _ = self.restore(states, files=[initial,later,contents])
             self.assertEqual(bool(pair["norm_back"]),proves)
-            self.assertEqual(bool(pool),proves)
+            self.assertFalse(pool)
+            self.assertEqual(bool(pair["content_notes"]), proves)
 
 
     def test_tree_and_dates_redelivery_with_late_observation(self):
@@ -263,7 +476,8 @@ class Round19Tests(unittest.TestCase):
             status, rows = replay_script(source,[])
         self.assertEqual(status,0,rows)
         self.assertTrue(all(r["packs"] for r in rows))
-        self.assertEqual([bool(r["proofs"]) for r in rows],[False,True,False,True])
+        self.assertFalse(any(r["proofs"] for r in rows))
+        self.assertTrue(all(_content_note_only(r) for r in rows[1::2]))
         probe = subprocess.run([sys.executable,"-B",str(root/"claude_probe"/"orphan_message_rewrite_check.py")],
                                capture_output=True,text=True)
         self.assertEqual(probe.returncode,0,probe.stdout+probe.stderr)
@@ -340,10 +554,11 @@ class Round18Tests(unittest.TestCase):
                 trees["first"] = source
                 read.clear()
                 pair = scan.pair_rewrite("o/r","before","after",event["ref"],event["timestamp"],earliest_seen=seen)
-                pool, _ = scan.scan_dangling_pool("o/r",[event],[candidate],set(),earliest_seen=seen)
+                pool, notes = scan.scan_dangling_pool("o/r",[event],[candidate],set(),earliest_seen=seen)
                 with self.subTest(source=source):
                     self.assertEqual(bool(pair["norm_back"]), expected)
-                    self.assertEqual(any("B3-NORM" in proof for proof in pool), expected)
+                    self.assertFalse(pool)
+                    self.assertEqual(any(n.startswith("B3-NORM ") for n in notes), expected)
                     self.assertIn("first", read)
 
     def test_git_root_binding_and_malformed_oid(self):
@@ -501,6 +716,8 @@ class Round17Tests(unittest.TestCase):
         with patch.object(scan, "api", api):
             result = scan.pair_rewrite("o/r", "old", "head", "refs/heads/main", "2026-12-02T12:00:00Z",
                                        graph=graph, no_data=gaps)
+        self.assertFalse(result["back_comm"] or result["back_auth"])
+        self.assertEqual(bool(result["content_notes"]), bool(result["norm_back"]))
         return result["norm_back"], tree_reads, gaps
 
     def test_deep_content_ranks_twin_over_earlier_decoys(self):
@@ -652,11 +869,13 @@ class Round16Tests(unittest.TestCase):
             return {"_orphan":True}
         seen = {"c":scan.iso_ts("2025-01-01"),"n":scan.iso_ts("2025-01-03")}
         with patch.object(scan, "api", api):
-            def proofs():
-                return scan.scan_dangling_pool("o/r",[ev],[live],set(),earliest_seen=seen)[0]
-            self.assertTrue(any(p.startswith("B3-NORM") for p in proofs()))
+            def inspect():
+                proofs, notes = scan.scan_dangling_pool("o/r",[ev],[live],set(),earliest_seen=seen)
+                self.assertFalse(proofs)
+                return [n for n in notes if n.startswith("B3-NORM ")]
+            self.assertTrue(inspect())
             target.append(entry("added.py","extra",30))
-            self.assertFalse(proofs())
+            self.assertFalse(inspect())
 
     def test_cleanup_walk_bound_reports_missing_coverage(self):
         old = [_commit(str(i), "2025-01-01T00:00:00Z", tree="same-tiny-tree") for i in range(4)]
@@ -687,7 +906,10 @@ class Round15Tests(unittest.TestCase):
         forged = self.probe(stem, case, True)
         honest = self.probe(stem, case, False)
         self.assertFalse(honest["contradictions"], honest)
-        self.assertTrue(any(c.startswith(code) for c in forged["contradictions"]), forged)
+        if code == "B1-NORM":
+            self.assertTrue(_content_note_only(forged, code), forged)
+        else:
+            self.assertTrue(any(c.startswith(code) for c in forged["contradictions"]), forged)
 
     def test_middle_commit_content(self):
         self.check_pair("e2_middle_commit_content_check", "run_case", "C8")
@@ -1344,8 +1566,7 @@ class Phase2HardeningTests(unittest.TestCase):
             r = scan.scan(repo, check_external=False)
         finally:
             scan.api = orig
-        self.assertEqual(r["verdict"], "CONTRADICTED")
-        self.assertTrue(any("B1-NORM" in c for c in r["contradictions"]), r["contradictions"])
+        self.assertTrue(_content_note_only(r, "B1-NORM"), r)
 
     def test_n11_b7_walks_non_tip_branch_creation_commits(self):
         repo = "attacker/n11"
@@ -1721,10 +1942,11 @@ class CodexRound5Tests(unittest.TestCase):
                     new["commit"]["author"]["date"] = parent["commit"]["author"]["date"]
                     new["commit"]["committer"]["date"] = "2023-04-01T00:00:00Z"
                 pair = scan.pair_rewrite("org/r", "old", "copy", ev["ref"], ev["timestamp"], earliest_seen=seen)
-                pool, _ = scan.scan_dangling_pool("org/r", [ev], [new], set(), earliest_seen=seen)
+                pool, notes = scan.scan_dangling_pool("org/r", [ev], [new], set(), earliest_seen=seen)
                 with self.subTest(shifted=shifted):
                     self.assertEqual(bool(pair["blob_back"]), shifted)
-                    self.assertEqual(bool(pool), shifted)
+                    self.assertFalse(pool)
+                    self.assertEqual(any(n.startswith("B3-NORM ") for n in notes), shifted)
 
         # Duplicate metadata needs topology. Of two candidate replacements, only one has the old parent.
         base_a = _commit("a", "2020-01-01T00:00:00Z")
@@ -2479,8 +2701,8 @@ class LiveRegressionTests(unittest.TestCase):
 
     def test_bypass3_perturb_orphan_blob(self):
         r = scan.scan("cabibbz/backdate-lab-b3-perturb", check_external=False)
-        self.assertEqual(r["verdict"], "CONTRADICTED")
-        self.assertTrue(any("B1-BLOB " in c for c in r["contradictions"]), r["contradictions"])
+        self.assertEqual(r["verdict"], "UNSUPPORTED")
+        self.assertTrue(_content_note_only(r, "B1-BLOB"), r)
 
     def test_bypass4_force_push_flood(self):
         r = scan.scan("cabibbz/backdate-lab-b4-flood", check_external=False)
@@ -2520,6 +2742,8 @@ if __name__ == "__main__":
     args, rest = ap.parse_known_args()
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(Round21Tests))
+    suite.addTests(loader.loadTestsFromTestCase(Round20Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round19Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round18Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round17Tests))

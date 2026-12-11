@@ -4,12 +4,12 @@
 Hermes's test_n6 forgery (orphan rewrite where every file is whitespace-perturbed, so only the normalized
 B1-NORM check can see it) with K fresh commits stacked on top. pair_rewrite() feeds the normalized check from
 `new[:15]`, the NEWEST 15 commits of the new history, so K >= 15 fresh commits push the backdated one out.
-Prints the verdict for K = 1 and K = 15. Both should be CONTRADICTED with B1-NORM.
+Prints the verdict for K = 1 and K = 15. Both should report B1-NORM and withhold corroboration.
 """
 import base64, os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import scan
-from test_scan import _commit
+from test_scan import _content_note_only, _commit
 
 
 def run(k):
@@ -61,7 +61,7 @@ def run(k):
 bad = 0
 for k in (1, 15):
     r = run(k)
-    norm = any("B1-NORM" in c for c in r["contradictions"])
-    bad += not (r["verdict"] == "CONTRADICTED" and norm)
+    norm = _content_note_only(r, "B1-NORM")
+    bad += not norm
     print(f"{k:2d} fresh commit(s) on top -> {r['verdict']:26s} B1-NORM={norm}")
 sys.exit(1 if bad else 0)
