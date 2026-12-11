@@ -2,7 +2,8 @@
 with their histories and file bytes served as real Git objects through scan._rewrite_pack, so the git-transport
 content path (the normal path when git is available) is what gets tested. The same scripts run directly exercise the
 bounded REST fallback and stay open there. Expected: every planted twin CONTRADICTED; a twin with one original file
-deleted or genuinely edited gets no proof (the zero-missing-files rule; see PROOF_RULES.md).
+deleted or genuinely edited gets no proof (the zero-missing-files rule; see PROOF_RULES.md); an honest restore of an
+older snapshot (claude_probe/stale_tip_restore_check.py) must not be CONTRADICTED over git either.
 Run from the project root: python -B claude_probe/n6_git_content_check.py"""
 import contextlib,sys,urllib.parse,base64,json
 from pathlib import Path
@@ -82,4 +83,10 @@ if __name__=='__main__':
             ok=code==0 and all(s['verdict']=='CONTRADICTED' for s in planted) and all(s['verdict']!='CONTRADICTED' for s in honest)
         bad+=not ok
         print(file,args,variant or '',[s['verdict'] for s in r],'ok' if ok else 'FAIL')
+    # Must-not-fire over git: an honest restore of an older snapshot (pairs: honest, control).
+    with contextlib.redirect_stdout(open(__import__('os').devnull,'w')):
+        code,r=replay_script('stale_tip_restore_check.py',[])
+    ok=code==0 and all(s['verdict']!='CONTRADICTED' for s in r[0::2]) and all(s['verdict']=='CONTRADICTED' for s in r[1::2])
+    bad+=not ok
+    print('stale_tip_restore_check.py',[s['verdict'] for s in r],'ok' if ok else 'FAIL')
     sys.exit(1 if bad else 0)

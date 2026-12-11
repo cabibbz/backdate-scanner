@@ -562,3 +562,20 @@ older than this round: (1) an honest orphan rewrite that edits only commit messa
 (`claude_probe/orphan_message_rewrite_check.py`). (2) still open: restoring an older snapshot is `CONTRADICTED` when the
 replaced tip differs only in ignored files (`open_probe/stale_tip_restore_check.py`, PROOF_RULES "Still open" 0).
 Full suite 101/101 (93 offline, 8 live), `scan.py` `8d3920868760`.
+
+## Round 19 (Codex dated proofs by first appearance, 2026-12-11)
+
+Rewrite proofs (exact, blob, normalized, deep, dangling) now measure the shift from the first replaced commit that held the
+matched paths and content (`_ReplacedHistory`): reverts and deletions lead back to the earlier occurrence; an unread
+required tree, a missing parent or two independent introductions on merged branches withhold the proof with a `no_data`
+reason. B7 treats a new commit with the same tree and both dates as a replaced commit as a redelivery (message-only
+rewrites move from `UNSUPPORTED` to `CONSISTENT, NOT CONFIRMED`). Zero missing files kept: a partial rule would accuse an
+honest restore sharing seven of eight files whose content Codex verified in the lodash 4.17.15 npm tarball (published
+2019-07-19), though all seven first appeared in the replaced history in 2026; the same files as a whole project are still
+accused in rounds 18 and 19. Replay: 118 repos and 91 controls, no verdict changed; zero existing B1-family proofs, so
+none moved reference. 101 GitHub requests, 95 git requests.
+
+Supervisor (Claude): the first-appearance walk is safe by construction (it withholds whenever the origin is not unique
+or not read). `claude_probe/stale_tip_restore_check.py` passes on REST and over git (added to
+`claude_probe/n6_git_content_check.py`); its control (2026 code under a 2020 date) stays `CONTRADICTED`. The lodash case
+is the remaining false accusation and the next round. Full suite 109/109 (101 offline, 8 live), `scan.py` `dbbca6d904d0`.

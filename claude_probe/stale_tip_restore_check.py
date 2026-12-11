@@ -1,10 +1,10 @@
-"""OPEN FALSE ACCUSATION (Claude, 2026-12-11; every version through round 18). Must-not-fire: the old tip's last commit only bumped LICENSE (excluded from content proof), so
+"""False accusation in every version through round 18 (Claude, 2026-12-11; fixed in Codex round 19). Must-not-fire: the old tip's last commit only bumped LICENSE (excluded from content proof), so
 the snapshot an honest user restores already existed at P1. Old history: P1 (2020-06-01: app.py, lib.py, README.md,
 LICENSE 2020), T (2026-11-01: LICENSE year bumped only). Force push 2026-12-01 to orphan N dated 2020-06-15 whose tree IS
 P1's tree (mode same) or P1's files CRLF-perturbed (mode ws). Nothing in N postdates 2020-06-01, so N's claimed date
 is not contradicted by anything. Control (must fire): T also changed app.py and N carries T's app.py.
 The proof dates the matched content by the replaced TIP, not by the first replaced commit that already held it
-(pattern 3). Run from the project root: python -B open_probe/stale_tip_restore_check.py   (exits 1 while open)"""
+(pattern 3). Run from the project root: python -B claude_probe/stale_tip_restore_check.py"""
 import base64, os, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, root); sys.dont_write_bytecode = True
 import scan

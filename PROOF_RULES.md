@@ -82,14 +82,20 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
 
 ## Still open, ranked
 
-0. **False accusation, open (found 2026-12-11, every version through `8d3920868760`):** B1-BLOB, B1-NORM and the deep
-   search date the matched content by the replaced TIP. When the tip differs from an earlier replaced commit only in
-   files the proof ignores (LICENSE, `.gitignore`, `__init__.py`, empty or vendored files), an honest force push that
-   restores that earlier snapshot, dated after it, is `CONTRADICTED` although nothing in it postdates its claim. Pattern
-   3 (a later record treated as first existence). Fix: measure the shift from the first replaced commit that already
-   held the matched content. Repro: `open_probe/stale_tip_restore_check.py`. A related false accusation, an honest
-   date-preserving rewrite that edits only commit messages of an orphan history (`git filter-repo --message-callback`),
-   was `CONTRADICTED` by B1-BLOB through `7aeb0d8ff19e` and is fixed in round 18 (`claude_probe/orphan_message_rewrite_check.py`).
+0. **False accusation, open (Codex round 19):** B1-BLOB and B1-NORM infer "the same content moved back in time" from
+   content identity (pattern 5). The replaced history only shows when content entered THIS repo; content copied from
+   elsewhere can be older. Codex verified the case with seven lodash 4.17.15 files (npm tarball, integrity-checked,
+   published 2019-07-19): when they are the whole project, first recorded in the replaced history in 2026, an honest restore
+   dated 2020 is `CONTRADICTED` by B1-NORM in rounds 18 and 19. The same evidence is why proof still needs every original
+   file (a partial rule would also accuse a 2020 restore sharing seven of eight files). Reproduction (local, third-party
+   bytes): `codex_probe/round19/partial_case.py`. Options under evaluation: require matched content to have been changed
+   inside the replaced history, or check exact blobs against an outside archive.
+   ~~Content dated by the replaced tip~~ **fixed in Codex round 19** (`dbbca6d904d0`; was, in every version through
+   `8d3920868760`: restoring an older snapshot was `CONTRADICTED` when the replaced tip differed from it only in ignored
+   files). Shallow, deep and dangling proofs now measure the shift from the first replaced commit that held the matched
+   paths and content, following reverts and deletions; an unread tree, a missing parent or independent introductions on
+   merged branches withhold the proof. Repro: `claude_probe/stale_tip_restore_check.py`. Also fixed earlier: an honest
+   orphan message-only rewrite was `CONTRADICTED` through `7aeb0d8ff19e` (`claude_probe/orphan_message_rewrite_check.py`).
 
 1. **The false-accusation rate is only bounded, not established**: 0 of 20 random repos (round 4), then
    **0 of 118** in Codex round 10 (2026-12-10, `564ede070a61`): 0/40 on a fresh uniform repository-ID control

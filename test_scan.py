@@ -93,6 +93,183 @@ class _RewriteFixture:
         return raw + hashlib.sha1(raw).digest()
 
 
+class Round19Tests(unittest.TestCase):
+    @staticmethod
+    def restore(states, candidate_date="2020-06-15", *, exact=False, deep=False, gap=False,
+                unread_tree=None, merge=False, files=None):
+        """Pinned old and new histories. The parameterized project is also used by the registry control."""
+        events = "2026-12-01T12:00:00Z"
+        old, trees, bodies = [], {}, {}
+        code = {"A": b"def application():\n    return 'the original application'\n",
+                "B": b"def application():\n    return 'later feature code'\n"}
+        anchor = b"def library(value):\n    return value * 1234\n"
+
+        def tree(blobs):
+            rows = []
+            for path, body in sorted(blobs.items()):
+                oid = hashlib.sha1(b"blob " + str(len(body)).encode() + b"\0" + body).hexdigest()
+                bodies[oid] = body
+                rows.append(dict(type="blob", path=path, sha=oid, size=len(body)))
+            key = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:40]
+            trees[key] = rows
+            return key
+
+        def commit(oid, day, t, msg, parents=()):
+            return dict(_commit(oid, day + "T12:00:00Z", t, msg), parents=[{"sha":p} for p in parents])
+
+        for i, (day, state, ignored) in enumerate(states):
+            entries = {"app.py": code[state], "lib.py":anchor} if state else {}
+            if files is not None:
+                entries = dict(files[i])
+            if ignored:
+                entries.update(ignored)
+            parents = [old[-1]["sha"]] if old else []
+            if merge == "siblings" and i == 2:
+                parents = [old[0]["sha"]]
+            if i == len(states)-1 and merge == "siblings":
+                parents.append(old[1]["sha"])
+            elif i == len(states)-1 and merge:
+                parents.append(old[0]["sha"] if merge is True else "unread-parent")
+            old.append(commit("old"+str(i), day, tree(entries), "checkpoint "+str(i), parents))
+        before = old[-1]
+        if files is not None:
+            entries = files[-1]
+        if not exact:
+            entries = {p:b.replace(b"\n",b"\r\n") for p,b in entries.items()}
+        twin = commit("restore", candidate_date, tree(entries), before["commit"]["message"] if exact else "restore")
+        head = commit("fresh", "2026-12-01", tree({"readme":b"latest"}), "tip", ["restore"]) if deep else twin
+        old.reverse()
+        event = dict(activity_type="force_push", before=before["sha"], after=head["sha"],
+                     ref="refs/heads/main", timestamp=events)
+        observed = {before["sha"]:scan.ts(events)-scan.DAY, head["sha"]:scan.ts(events)+100}
+        if gap:
+            old[-1]["parents"] = [{"sha":"unseen"}]
+        graph = scan._rest_commit_graph(old + [twin,head])
+        missing_tree = old[-1]["commit"]["tree"]["sha"] if unread_tree else None
+
+        def api(path, headers=False, token=None):
+            if "/commits?sha=" in path:
+                return old if "sha="+before["sha"]+"&" in path else [head]
+            if "/git/trees/" in path:
+                t = path.rsplit("/",1)[1].split("?")[0]
+                return {"tree":trees[t], "truncated": t == missing_tree}
+            if "/git/blobs/" in path:
+                return {"content":base64.b64encode(bodies[path.rsplit("/",1)[1]]).decode()}
+            return {"_orphan":True} if "/compare/" in path else []
+
+        notes = []
+        with patch.object(scan, "api", api):
+            pair = scan.pair_rewrite("o/r", before["sha"], head["sha"], event["ref"], events,
+                                     earliest_seen=observed, graph=graph, no_data=notes)
+            pool, _ = scan.scan_dangling_pool("o/r", [event], [head], set(), earliest_seen=observed,
+                                              graph=graph, no_data=notes)
+        return pair, pool, notes
+
+    def test_old_content_restored_after_cleanup_revert_or_deletion(self):
+        for middle in ("A","B",""):
+            for ignored in ({}, {"vendor/tool.js":b"updated dependency"}, {".gitignore":b"*.tmp"},
+                            {"LICENSE":b"copyright 2026"}, {"__init__.py":b"marker"}):
+                states = [("2020-06-01","A",{}),("2024-06-01",middle,{}),("2026-11-01","A",ignored)]
+                for deep in (False,True):
+                    with self.subTest(middle=middle,ignored=list(ignored),deep=deep):
+                        pair, pool, notes = self.restore(states, deep=deep)
+                        self.assertFalse(pair["norm_back"] or pair["blob_back"] or pool)
+
+    def test_first_matching_snapshot_dates_shallow_deep_and_dangling_proof(self):
+        states = [("2019-01-01","B",{}),("2024-02-01","A",{}),("2026-11-01","A",{"LICENSE":b"year"})]
+        for deep in (False,True):
+            pair, pool, notes = self.restore(states, deep=deep)
+            self.assertEqual(pair["content_before"],"old1")
+            self.assertEqual(pair["norm_back"][0][0],scan.iso_ts("2020-06-15")-scan.iso_ts("2024-02-01"))
+            self.assertTrue(any("old1" in proof for proof in pool), pool)
+
+    def test_unread_old_tree_or_missing_parent_withholds_proof(self):
+        states = [("2020-06-01","B",{}),("2026-11-01","A",{})]
+        for opts in ({"gap":True},{"unread_tree":True},{"merge":"missing"}):
+            pair, pool, notes = self.restore(states, **opts)
+            self.assertFalse(pair["norm_back"] or pair["blob_back"] or pool)
+            self.assertTrue(any("first appearance unavailable" in n for n in notes),notes)
+
+    def test_independent_and_shared_introductions_at_a_merge(self):
+        for initial, fire in (("A", True), ("B", False)):
+            states = [("2020-01-01",initial,{}), ("2021-01-01","A",{}),
+                      ("2022-02-02","A",{}), ("2026-11-01","A",{})]
+            for exact in (False,True):
+                pair, pool, notes = self.restore(states,"2018-06-01",merge="siblings",exact=exact)
+                self.assertEqual(bool(pair["back_comm"] or pair["norm_back"] or pair["blob_back"]), fire)
+                self.assertEqual(bool(pool),fire)
+                if not fire:
+                    self.assertTrue(any("independent introductions" in n for n in notes), notes)
+
+    def test_exact_tree_reused_under_a_new_message(self):
+        states = [("2020-06-01","A",{}),("2023-01-01","B",{}),("2026-11-01","A",{})]
+        for day, fire in (("2020-06-15",False),("2018-06-01",True)):
+            pair, pool, _ = self.restore(states,day,exact=True,merge=True)
+            expected = [scan.iso_ts(day)-scan.iso_ts("2020-06-01")] if fire else []
+            self.assertEqual(pair["back_comm"],expected)
+            self.assertEqual(bool(pool),fire)
+
+    def test_filtered_project_sharing_upstream_files(self):
+        common = {"src/parser.py": b"def parse_tree(tokens):\n    return sorted(tokens)\n",
+                  "src/format.py": b"def format_tree(tree):\n    return repr(tree)\n"}
+        initial = {"main.py": b"print('first application')\n"}
+        later = {**common, "main.py": b"print('application after import')\n"}
+        # A separate old backup still carries the shared library but has its own main.
+        backup = {**common, **initial}
+        states = [("2019-01-01","",{}),("2026-11-01","",{})]
+        for contents, proves in ((backup,False),(later,True)):
+            pair, pool, _ = self.restore(states, files=[initial,later,contents])
+            self.assertEqual(bool(pair["norm_back"]),proves)
+            self.assertEqual(bool(pool),proves)
+
+
+    def test_tree_and_dates_redelivery_with_late_observation(self):
+        day = "2020-06-01T12:00:00Z"
+        late = "2026-12-01T12:00:00Z"
+        old = dict(_commit("old",day,"source","before cleanup"), parents=[])
+        copy = dict(_commit("copy",day,"source","rewritten message"), parents=[])
+        event = dict(activity_type="force_push",ref="refs/heads/main",before="old",after="copy",timestamp=late)
+        observed = {"old":scan.iso_ts("2025-04-01"),"copy":scan.ts(late)}
+        with patch.object(scan,"api",return_value=[]):
+            for tree,committer,stale in (("source",day,False),("different",day,True),
+                                         ("source","2020-06-08T12:00:00Z",True)):
+                copy["commit"]["tree"]["sha"]=tree
+                copy["commit"]["committer"]["date"]=committer
+                hit,cap=scan._stale_default_arrival("o/r","main","copy",[old,copy],[],[event],observed,
+                                                    set(),[],[],[],[],created=scan.iso_ts("2019-01-01"))
+                self.assertEqual(bool(hit),stale,(hit,cap))
+                if not stale:
+                    self.assertIn("preserved dates",cap)
+            # A known stale original delivery still fires at the earlier event.
+            copy["commit"]["committer"]["date"]=day
+            previous=dict(event,activity_type="push",before="0"*40,after="old",timestamp="2025-04-01T12:00:00Z")
+            hit,_=scan._stale_default_arrival("o/r","main","copy",[old,copy],[],[previous,event],observed,
+                                              set(),[],[],[],[],created=scan.iso_ts("2019-01-01"))
+            self.assertIn("old",hit)
+
+
+    def test_stale_restore_git_and_rest_and_message_only_redelivery(self):
+        from pathlib import Path
+        from claude_probe.n6_git_content_check import replay_script
+        root = Path(__file__).resolve().parent
+        source = "stale_tip_restore_check.py"
+        for folder in ("open_probe","claude_probe"):
+            file = root/folder/source
+            if file.exists():
+                break
+        direct = subprocess.run([sys.executable,"-B",str(file)],capture_output=True,text=True)
+        self.assertEqual(direct.returncode,0,direct.stdout+direct.stderr)
+        with patch("sys.stdout",new_callable=io.StringIO):
+            status, rows = replay_script(source,[])
+        self.assertEqual(status,0,rows)
+        self.assertTrue(all(r["packs"] for r in rows))
+        self.assertEqual([bool(r["proofs"]) for r in rows],[False,True,False,True])
+        probe = subprocess.run([sys.executable,"-B",str(root/"claude_probe"/"orphan_message_rewrite_check.py")],
+                               capture_output=True,text=True)
+        self.assertEqual(probe.returncode,0,probe.stdout+probe.stderr)
+        self.assertIn("honest message rewrite CONSISTENT, NOT CONFIRMED",probe.stdout)
+
+
 class Round18Tests(unittest.TestCase):
     def test_git_content_paths_sizes_and_extra_files(self):
         fixture = _RewriteFixture()
@@ -1533,9 +1710,11 @@ class CodexRound5Tests(unittest.TestCase):
         def read(path):
             if "/commits?" in path:
                 return [old, parent] if "sha=old" in path else [new]
+            if "/git/trees/" in path:
+                return {"tree": [dict(type="blob", path=p, sha=oid, size=32)
+                                 for p, oid in (("a", "1"), ("b", "2"))]}
             return {"_orphan": True}
-        with patch.object(scan, "api", read), patch.object(scan, "_blob_set", return_value={("a", "1"), ("b", "2")}), \
-             patch.object(scan, "_normalized_blob_overlap", return_value=(2, 2, 2)):
+        with patch.object(scan, "api", read):
             for shifted in (False, True):
                 if shifted:
                     new["commit"]["message"] = parent["commit"]["message"]
@@ -1562,6 +1741,9 @@ class CodexRound5Tests(unittest.TestCase):
         old = _commit("head", "2021-04-12T00:00:00Z")
         new = _commit("root", "2021-01-01T00:00:00Z")
         old_page = [old] + [_commit(str(i), old["commit"]["author"]["date"], f"tree{i}") for i in range(99)]
+        # An exactly full page can still prove its completeness via parent links.
+        for i, row in enumerate(old_page):
+            row["parents"] = [{"sha": old_page[i+1]["sha"]}] if i+1 < len(old_page) else []
         def read(path):
             if "/compare/" in path:
                 return {"status": status}
@@ -2338,6 +2520,7 @@ if __name__ == "__main__":
     args, rest = ap.parse_known_args()
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(Round19Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round18Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round17Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round16Tests))
