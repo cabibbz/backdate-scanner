@@ -204,3 +204,16 @@ claim, largest lag and keyed draws across one-year bands, so a forger cannot ste
 `read N of M`. Residual: one inconsistent snapshot among many distinct late trees can go unread. No verdict changed on
 the 118-repo replay or the 91 controls (the new targets ran on 25 of the 32 `UNSUPPORTED` repos). Evidence:
 `codex_probe/round24/REPORT.md`, `codex_probe/round25/REPORT.md`.
+
+### Precision where backdating lives (Codex round 26, measurement only)
+
+Uniform random sample (exact repository IDs, 12,527 drawn) of public non-fork repos created 2026-09-01 to 2026-11-30 whose
+default-branch history claims a date at least 365 days before creation: 25 repos, 4 `CONTRADICTED`, 21 `UNSUPPORTED`. All 4
+contradictions hold at the scope claimed: three C10 (claim A: lockfiles holding npm or PyPI artifacts published after the
+commit dates, `rezakl/serverless-speech-to-text-ts`, `akshatgcodes/Sniplink`, `ivyroseruh1-eng/shipnest-cz`) and one B1 (claim
+C: a GitHub-verified root replaced by an unsigned exact copy moved back 696 days). Precision 4/4 (exact 95% interval
+39.8% to 100%). `shipnest-cz` inherited an upstream template that was already misdated, so a contradiction must never be
+read as attributing the backdate to the repo owner. Most `UNSUPPORTED` repos were imports or mirrors of older upstream work
+(GH Archive and release tags confirm the upstream dates). Declined: a proposed proof for commits dated before Git existed
+(one generator reuses an empty root dated 2000-01-01), because CVS/SVN conversions honestly carry pre-2005 dates into Git
+objects. Evidence: `codex_probe/round26/REPORT.md` (local).

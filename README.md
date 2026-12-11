@@ -17,6 +17,8 @@ Git commit dates are written by whoever makes the commit, so any date can be fak
   - The 8 live tests scan the author's specimen and lab repos, which are private, so the live tests pass only with the author's token.
 - Measured on 118 public repos chosen to be hard for it (Codex rounds 10 to 13, replayed through round 25): 0 false accusations (0 of 40 on a uniform random control, 0 to 8.81% at 95%).
 - Confirmed catches in the wild: `dev-sas002/cedx-agent` and `remotecraftr/TradeGPT` (2026 repos whose 2020-2023 commits pin packages and images released years later; adjudicated in Codex round 24).
+- Where backdating lives (Codex round 26): a uniform random sample of 25 public repos created 2026-09 to 2026-11 whose history claims to be at least a year older. 4 were `CONTRADICTED` and all 4 were confirmed by outside evidence (precision 4/4, 95% interval 40% to 100%); the other 21 were `UNSUPPORTED`, mostly honest imports and mirrors of older upstream work. Population recall is not measured.
+- **A contradiction is about the dated snapshot, not about who made it.** Templates and copied projects carry their dates along: `shipnest-cz` inherited a template that was already misdated upstream, seven months before it was copied.
 - Known open items are ranked under "Still open" in `PROOF_RULES.md`. The main ones:
   - Renamed default branches: 17 of 28 honest renamed repos are still `UNSUPPORTED` (was 26), mostly old branches with very long logs or records that GitHub no longer serves.
   - **History rewrites (owner decision, 2026-12-11):** a rewrite is proof only when an exact copy (same tree and same message) moved its author date back, or moved its committer date to more than a day before its own author date. A match on content alone (B1-BLOB, B1-NORM, deep and dangling matches) is a note that withholds `CORROBORATED`, never proof: a replaced history only shows when content was pushed, so restoring older, never-pushed history or copied files looks the same. Undoing a rebase (committer dates restored, author dates unchanged) is a note too.
@@ -32,7 +34,7 @@ Git commit dates are written by whoever makes the commit, so any date can be fak
 - `PROOF_RULES.md`: ledger of every rule that can produce `CONTRADICTED`, the recurring bug patterns behind past false accusations and evasions, and the ranked open items.
 - `BYPASS_ANALYSIS.md`: adversarial bypasses (`N1` to `N18`), how each was tested, and its current status.
 - `DETECTION_LIMITS.md`: chronology of the outside clocks and what can and cannot be proven for each era.
-- `CODEX_REVIEW.md`: twenty-five rounds of independent review by a Codex agent, with supervisor notes. Its evidence links into `codex_probe/` and the `C:/Users/...` paths point to raw data that is kept local and not published (API dumps about third-party repos and about 1.2 GB of git mirrors).
+- `CODEX_REVIEW.md`: twenty-six rounds of independent review by a Codex agent, with supervisor notes. Its evidence links into `codex_probe/` and the `C:/Users/...` paths point to raw data that is kept local and not published (API dumps about third-party repos and about 1.2 GB of git mirrors).
 - `FORK_PROVENANCE.md`: the fork false-positive class and its fix.
 - `claude_probe/`: runnable attack and false-accusation reproductions. Each exits 0 when the scanner handles its case.
 - `open_probe/`: known evasions still open; each exits 1 until fixed (not run by the suite).

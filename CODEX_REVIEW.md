@@ -647,3 +647,10 @@ calls and 1 git transfer. 733 GitHub requests.
 Supervisor (Claude): read the B7 change (early returns replaced by "first stale hit wins", returned at the end); verified
 both repos live: TradeGPT was caught on a different late snapshot than in Codex's run (2021-09 commit pinning Django 4.2
 and pandas 2.0), as the keyed selection intends. Note for ad-hoc runs: `scan.py` reads `GH_TOKEN`, not `BDSCAN_GH`.
+
+## Round 26 (Codex measured precision where backdating lives, 2026-12-11; no code change)
+
+25 uniformly drawn 2026 repos with history claiming to be a year or more older: 4 `CONTRADICTED`, all confirmed (three
+C10 lockfile cases, one B1 backward rewrite of a GitHub-verified root), 21 `UNSUPPORTED`. Precision 4/4 (39.8% to 100%).
+1,256 GitHub requests. Supervisor (Claude): declined the suggested pre-2005 "Git did not exist yet" proof (honest
+CVS/SVN conversions); recorded the attribution caution from `shipnest-cz` in the README.
