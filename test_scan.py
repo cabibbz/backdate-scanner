@@ -30,6 +30,186 @@ if not os.environ.get("GH_TOKEN"):
 import scan
 
 
+class _RewriteFixture:
+    """Canonical Git objects and a depth-one pack for offline upload-pack tests."""
+    def __init__(self):
+        self.objects = {}
+        self.children = {}
+        self.calls = []
+
+    def put(self, kind, body, children=()):
+        oid = hashlib.sha1(kind + b" " + str(len(body)).encode() + b"\0" + body).hexdigest()
+        self.objects[oid] = (kind, body)
+        self.children[oid] = children
+        return oid
+
+    def tree(self, files):
+        nested = {}
+        for path, body in files.items():
+            node = nested
+            parts = path.split(b"/")
+            for part in parts[:-1]:
+                node = node.setdefault(part, {})
+            node[parts[-1]] = self.put(b"blob", body)
+        def build(node):
+            rows, children = [], []
+            for name, value in sorted(node.items(), key=lambda x: x[0] + (b"/" if isinstance(x[1], dict) else b"")):
+                if isinstance(value, dict):
+                    oid = build(value)
+                    children.append(oid)
+                    mode = b"40000"
+                else:
+                    oid, mode = value, b"100644"
+                rows.append(mode + b" " + name + b"\0" + bytes.fromhex(oid))
+            return self.put(b"tree", b"".join(rows), children)
+        return build(nested)
+
+    def commit(self, tree, message, parents=(), stamps=(1500000000, 1500000000)):
+        headers = ["tree " + tree] + ["parent " + p for p in parents]
+        headers += [f"{k} Dev <dev@example.org> {t} +0000" for k,t in zip(("author","committer"),stamps)]
+        return self.put(b"commit", ("\n".join(headers) + "\n\n" + message + "\n").encode(), [tree])
+
+    def pack(self, name, wants, trees_only, deadline, meter):
+        import struct
+        import zlib
+        selected, stack = set(), list(wants)
+        while stack:
+            oid = stack.pop()
+            if oid not in selected:
+                selected.add(oid)
+                stack.extend(self.children[oid])
+        raw = bytearray(b"PACK" + struct.pack(">II", 2, len(selected)))
+        for oid in sorted(selected):
+            kind, body = self.objects[oid]
+            n = len(body)
+            tag = {b"commit": 1, b"tree": 2, b"blob": 3}[kind] << 4 | n & 15
+            n >>= 4
+            while n:
+                raw.append(tag | 128)
+                tag, n = n & 127, n >> 7
+            raw.append(tag)
+            raw.extend(zlib.compress(body))
+        self.calls.append((trees_only, len(wants)))
+        return raw + hashlib.sha1(raw).digest()
+
+
+class Round18Tests(unittest.TestCase):
+    def test_git_content_paths_sizes_and_extra_files(self):
+        fixture = _RewriteFixture()
+        files = {f"src/{i}.py".encode(): f"print('module {i} only')\n".encode() for i in range(30)}
+        files[b"src/a\tline\nbreak space.py"] = b"print('test delimiters')\n"
+        changed = {p: b + b" \n" for p, b in files.items()}
+        changed[b"extra.py"] = b"# a file introduced after the rewrite\n"
+        old, twin = fixture.tree(files), fixture.tree(changed)
+        changed[b"src/0.py"] = b"print('unrelated real change')\n"
+        edited = fixture.tree(changed)
+        del changed[b"src/0.py"]
+        deleted = fixture.tree(changed)
+        pins = {t: fixture.commit(t, "work") for t in (old, twin, edited, deleted)}
+        notes = []
+        with patch.object(scan, "_rewrite_pack", fixture.pack):
+            trees = scan._read_rewrite_trees("o/r", pins, notes)
+        self.assertEqual(notes, [])
+        cache = {scan._GIT_TREES: trees}
+        self.assertEqual(scan._git_matches(cache, old, twin), (31, 31, 31))
+        self.assertEqual(scan._git_matches(cache, old, edited)[0], 30)
+        self.assertEqual(scan._git_matches(cache, old, deleted)[0], 30)
+        self.assertEqual([x[0] for x in fixture.calls], [True, False])
+
+    def test_closed_delivery_after_gap_uses_its_own_time(self):
+        date, late = "2018-03-05T00:00:00Z", "2026-12-01T00:00:00Z"
+        base = dict(_commit("base", date), parents=[])
+        end = dict(_commit("end", date), parents=[{"sha": "base"}])
+        events = [dict(activity_type="push", ref="refs/heads/main", before=b, after=t, timestamp=d)
+                  for b,t,d in (("base","missing",date), ("base","end",late))]
+        def read(path, headers=False):
+            return (None, {}) if headers else None
+        with patch.object(scan, "api", read):
+            def judge():
+                return scan._stale_default_arrival("o/r","main","end",[base,end],[],events,{},set(),[],[],[],[])
+            hit, cap = judge()
+            self.assertIn("end", hit or "")
+            self.assertIn("missing", cap or "")
+            end["commit"]["author"]["date"] = end["commit"]["committer"]["date"] = late
+            hit, cap = judge()
+            self.assertIsNone(hit)
+            self.assertIn("missing", cap or "")
+
+    def test_borrowed_metadata_vs_honest_filtered_copy(self):
+        earlier = dict(_commit("original", "2018-01-01T00:00:00Z", "first", "update"), parents=[])
+        ref = dict(_commit("before", "2026-01-01T00:00:00Z", "ref", "update"), parents=[{"sha":"original"}])
+        candidate = dict(_commit("after", "2018-01-01T00:00:00Z", "copy", "update"), parents=[])
+        body = {"a": b"print('the whole application')\n", "b": b"print('distinct library code')\n",
+                "early": b"print('early edition')\n", "removed": b"print('removed by path filter')\n"}
+        body["a-ws"], body["b-ws"] = body["a"] + b"\n", body["b"] + b"\r\n"
+        trees = {"ref": ["a","b"], "copy":["a-ws","b-ws"]}
+        event = dict(activity_type="force_push", before="before", after="after", ref="refs/heads/main",
+                     timestamp="2026-02-01T00:00:00Z")
+        seen = {"before": scan.iso_ts("2026-01-02"), "after": scan.iso_ts("2026-02-02")}
+        read = []
+        def api(path):
+            if "/commits?" in path:
+                return [ref, earlier] if "sha=before" in path else [candidate]
+            if "/git/trees/" in path:
+                tree = path.rsplit("/",1)[1].partition("?")[0]
+                read.append(tree)
+                return {"tree": [dict(type="blob", path=f"m{i}.py", sha=oid, size=len(body[oid]))
+                                 for i,oid in enumerate(trees[tree])]}
+            if "/git/blobs/" in path:
+                return {"content":base64.b64encode(body[path.rsplit("/",1)[1]]).decode()}
+            return {"_orphan":True} if "/compare/" in path else None
+        with patch.object(scan, "api", api):
+            for source, expected in ((["early"], True), (["a","b","removed"], False)):
+                trees["first"] = source
+                read.clear()
+                pair = scan.pair_rewrite("o/r","before","after",event["ref"],event["timestamp"],earliest_seen=seen)
+                pool, _ = scan.scan_dangling_pool("o/r",[event],[candidate],set(),earliest_seen=seen)
+                with self.subTest(source=source):
+                    self.assertEqual(bool(pair["norm_back"]), expected)
+                    self.assertEqual(any("B3-NORM" in proof for proof in pool), expected)
+                    self.assertIn("first", read)
+
+    def test_git_root_binding_and_malformed_oid(self):
+        objects = _RewriteFixture()
+        tree = objects.tree({b"one":b"one", b"two":b"two"})
+        commit = objects.commit(tree, "work")
+        with patch.object(scan, "_rewrite_pack", objects.pack):
+            self.assertEqual(scan._read_rewrite_trees("o/r", {tree: "-invalid"}, []), {})
+            self.assertFalse(objects.calls)
+            notes = []
+            self.assertEqual(scan._read_rewrite_trees("o/r", {"0"*40: commit}, notes), {})
+            self.assertTrue(any("read 0 of 1" in line for line in notes))
+
+    def test_unread_delivery_breaks_the_interval(self):
+        early, late = "2018-05-01T12:00:00Z", "2026-03-01T12:00:00Z"
+        root = dict(_commit("root",early), parents=[])
+        first = dict(_commit("first",early), parents=[{"sha":"root"}])
+        gap = dict(_commit("gap","2012-01-01T00:00:00Z"), parents=[{"sha":"first"}])
+        last = dict(_commit("last",late), parents=[{"sha":"gap"}])
+        rows = [dict(activity_type="push", ref="refs/heads/main", before=b, after=a, timestamp=t)
+                for b,a,t in (("root","first",early),("first","missing",early),("gap","last",late))]
+        with patch.object(scan, "api", lambda path, headers=False: (None,{}) if headers else None):
+            def judge():
+                return scan._stale_default_arrival("o/r","main","last",[root,first,gap,last],[],rows,{},set(),[],[],[],[])
+            hit, cap = judge()
+            self.assertIsNone(hit)
+            self.assertIn("missing", cap or "")
+            first["commit"]["committer"]["date"] = "2012-01-01T00:00:00Z"
+            hit, cap = judge()
+            self.assertIn("first", hit or "")
+            self.assertIn("missing", cap or "")
+
+    def test_relative_content_after_path_filter(self):
+        def entry(path, oid):
+            return dict(type="blob", path=path, sha=oid, size=32, norm=oid)
+        ref = [entry("app.py","later"), entry("lib.py","shared")]
+        original = [entry("app.py","earlier"), entry("lib.py","shared"), entry("removed.py","filtered")]
+        for candidate, expected in ((ref, True), (original[:2], False), ([original[1]], False)):
+            with self.subTest(candidate=candidate):
+                cache = {"r":ref, "c":candidate, "o":original}
+                self.assertEqual(scan._reference_closer("o/r","r","c","o",cache,[]),expected)
+
+
 class Round17Tests(unittest.TestCase):
     def delivery(self, partial):
         start = "2018-01-01T00:00:00Z"
@@ -98,7 +278,7 @@ class Round17Tests(unittest.TestCase):
                 self.assertEqual(bool(expected[0]), claim == date)
                 self.assertIsNone(expected[1])
 
-    def deep_pair(self, changed=False, decoys=11, earlier_message=None):
+    def deep_pair(self, changed=False, decoys=11, earlier_message=None, earlier_content=False):
         old = _commit("old", "2026-12-01T00:00:00Z", tree="original")
         head = _commit("head", "2026-12-02T00:00:00Z", tree="latest")
         early = scan.iso_ts("2018-01-01")
@@ -128,6 +308,8 @@ class Round17Tests(unittest.TestCase):
                 return [old] if "sha=old" in path else [head]
             if "/git/trees/" in path:
                 tree_reads.append(oid)
+                if oid == "previous-tree" and earlier_content:
+                    oid = "edited"
                 return {"tree": [dict(type="blob", sha=oid + p, path=p, size=40)
                                  for p in (paths if oid in ("original", "edited") else ["README"])]}
             if "/git/blobs/" in path:
@@ -156,7 +338,7 @@ class Round17Tests(unittest.TestCase):
     def test_deep_copy_requires_message_as_well_as_dates(self):
         matches, _, _ = self.deep_pair(earlier_message="a different change")
         self.assertEqual([row[3] for row in matches], ["twin"])
-        matches, reads, _ = self.deep_pair(earlier_message="carry project")
+        matches, reads, _ = self.deep_pair(earlier_message="carry project", earlier_content=True)
         self.assertIn("edited", reads)
         self.assertFalse(matches)
 
@@ -1373,7 +1555,7 @@ class CodexRound5Tests(unittest.TestCase):
         copies = [_commit(s, "2020-06-01T00:00:00Z") for s in ("na", "nb")]
         for copy, base in zip(copies, (base_a, base_b)):
             copy["parents"] = [{"sha": base["sha"]}]
-        self.assertEqual(scan._preserved_copies([base_a, base_b, original], [base_a, base_b] + copies),
+        self.assertEqual(set(scan._aligned_copies([base_a, base_b, original], [base_a, base_b] + copies)),
                          {"a", "b", "na"})
 
     def test_deep_reset_ancestry(self):
@@ -2156,6 +2338,7 @@ if __name__ == "__main__":
     args, rest = ap.parse_known_args()
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(Round18Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round17Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round16Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round15Tests))

@@ -82,6 +82,15 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
 
 ## Still open, ranked
 
+0. **False accusation, open (found 2026-12-11, every version through `8d3920868760`):** B1-BLOB, B1-NORM and the deep
+   search date the matched content by the replaced TIP. When the tip differs from an earlier replaced commit only in
+   files the proof ignores (LICENSE, `.gitignore`, `__init__.py`, empty or vendored files), an honest force push that
+   restores that earlier snapshot, dated after it, is `CONTRADICTED` although nothing in it postdates its claim. Pattern
+   3 (a later record treated as first existence). Fix: measure the shift from the first replaced commit that already
+   held the matched content. Repro: `open_probe/stale_tip_restore_check.py`. A related false accusation, an honest
+   date-preserving rewrite that edits only commit messages of an orphan history (`git filter-repo --message-callback`),
+   was `CONTRADICTED` by B1-BLOB through `7aeb0d8ff19e` and is fixed in round 18 (`claude_probe/orphan_message_rewrite_check.py`).
+
 1. **The false-accusation rate is only bounded, not established**: 0 of 20 random repos (round 4), then
    **0 of 118** in Codex round 10 (2026-12-10, `564ede070a61`): 0/40 on a fresh uniform repository-ID control
    (0 to 8.81% at 95%; 0/60 with round 4, 0 to 5.96%) and 0 on six deliberately hard strata (renamed `main`,
@@ -103,12 +112,11 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
 5. Codex round 3 #12: C16 should compare the committer date against the matching signer's key.
 6. Object rules (C1, C7, C17, C18 rule 1) should report "commit object created after its claimed date"
    rather than implying the work was backdated.
-7. **Preserved-copy exemption on the blob/normalized paths (confirmed 2026-12-11):** a perturbed twin that borrows an
-   earlier commit's message and both dates is aligned to that commit as a "preserved copy" and skipped by B1-BLOB, B1-NORM
-   and the round-17 deep search (`open_probe/item7_borrowed_dates_perturbed_check.py`: the same forger one day off is
-   `CONTRADICTED`; with borrowed dates it is `UNSUPPORTED`). The exact-twin variant was real and is fixed
-   (`claude_probe/borrowed_dates_check.py`, `75e1c3988c8c`). Fix: exempt a copy only when its content matches the commit
-   it is aligned to, not merely its metadata (pattern 6).
+7. ~~Preserved-copy exemption on the blob/normalized paths~~ **fixed in Codex round 18** (`8d3920868760`; was: a
+   perturbed twin borrowing an earlier commit's message and both dates was skipped as that commit's "preserved copy").
+   Matching metadata now only names a possible original; the copy is exempt only if its content is closer to that original
+   than to the reference (identical tree, retained paths, normalized content; a tie withholds proof). Repro:
+   `claude_probe/item7_borrowed_dates_perturbed_check.py`.
 
 8. ~~N17 arrival-check padding~~ **fixed in round 8** (`b22bbb232191`; was: five fresh pushes
    on a dormant repo keep a backdated import out of B7's five-arrival window: `UNSUPPORTED` becomes
@@ -162,3 +170,10 @@ the normalized match reads at most 12 files and needs half of the old tree, so a
 than ~24 files is never proved; the deep search needs an identical path set (one added file hides a deep twin); and
 40 same-path decoys exhaust its 32-listing, 6-normalization budget (`open_probe/n6_shape_variant.py`,
 `open_probe/n6_decoy_variant.py`). Reading blobs over git transport would remove all three limits.
+Codex round 18 (`8d3920868760`) reads rewrite content over git transport (pinned `blob:none` fetch, then the needed
+blobs by object ID, `ls-tree -z`, hex-only arguments, no checkout, hooks or lazy fetch; 32 MiB and 90 s per comparison,
+128 MiB and 120 s per repository). On that path the 12-file ceiling, the identical-path-set rule and the 32/6 budget are
+gone: every date-qualified candidate is compared, extra files are allowed, and **every** original project file must match
+(zero missing files, so a twin with one file deleted or really edited is not proved; a partial match can also describe an
+honest derivative). Git-backed checks: `claude_probe/n6_git_content_check.py`. Without git, the REST fallback keeps the
+old limits (`open_probe/n6_shape_variant.py`, `open_probe/n6_decoy_variant.py` run that path).

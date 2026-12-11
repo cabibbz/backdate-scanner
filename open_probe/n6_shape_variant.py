@@ -3,7 +3,9 @@ commits on top, optionally EXTRA unrelated files added to the twin. B1-NORM comp
 the old tree, so a whitespace-perturbed project of more than ~24 files is never proved (any depth, before and after round 17);
 the round-17 deep search also needs an identical path set, so one added file hides a twin past the first 100 commits.
 Run from the project root: python -B open_probe/n6_shape_variant.py [K NFILES EXTRA]   (default runs 5 30 0 and 120 2 1;
-exits 1 while either is open) (Claude, 2026-12-11)"""
+exits 1 while either is open) (Claude, 2026-12-11)
+Since Codex round 18 these stubs exercise only the bounded REST fallback (no git objects); the git-transport path
+is covered by claude_probe/n6_git_content_check.py. Open only when git is unavailable."""
 import base64, os, sys, urllib.parse
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, root); sys.dont_write_bytecode = True

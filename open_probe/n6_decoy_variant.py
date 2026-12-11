@@ -2,7 +2,9 @@
 below the perturbed twin (ancestors, dated before it), each with the SAME paths (app.py, lib.py) but unrelated
 content, plus K fresh commits on top. A fix that ranks candidates by date order, path set or position is fooled.
 Round 17 catches D <= 10; at D = 40 the 32-listing / 6-normalization budget misses the twin (reported as "read N of M").
-Run from the project root: python -B open_probe/n6_decoy_variant.py [K] [D]   (default K=250 D=40; exits 1 while open) (Claude, 2026-12-11)"""
+Run from the project root: python -B open_probe/n6_decoy_variant.py [K] [D]   (default K=250 D=40; exits 1 while open) (Claude, 2026-12-11)
+Since Codex round 18 these stubs exercise only the bounded REST fallback (no git objects); the git-transport path
+is covered by claude_probe/n6_git_content_check.py. Open only when git is unavailable."""
 import base64, os, sys, urllib.parse
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); K = int(sys.argv[1]) if len(sys.argv) > 1 else 250; D = int(sys.argv[2]) if len(sys.argv) > 2 else 40
 sys.path.insert(0, root); sys.dont_write_bytecode = True

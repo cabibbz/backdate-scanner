@@ -541,3 +541,24 @@ more than ~24 files is never proved, because the normalized match reads at most 
 (`open_probe/n6_shape_variant.py`). All three come from reading content through REST at 2 requests a file. The
 borrowed-dates lead (item 7) is confirmed on the blob and normalized paths and on the new deep path
 (`open_probe/item7_borrowed_dates_perturbed_check.py`). Full suite 95/95 (87 offline, 8 live), `scan.py` `7aeb0d8ff19e`.
+
+## Round 18 (Codex moved rewrite content to git transport and closed item 7, 2026-12-11)
+
+Rewrite content is read over git transport: a pinned `filter blob:none`, `deepen 1` upload-pack request (protocol v2,
+fixed host, hex-only wants), each commit's root tree verified, then only the blobs at paths the reference or a possible
+original holds; `index-pack` into a temporary bare repository, `ls-tree -rz`, `cat-file --batch` with size checks.
+Normalized proof needs every original project file matched at its path; extra files are allowed. Item 7: a metadata
+match names a possible original, and the copy is exempt only if its content is closer to it than to the reference. The
+REST delivery fallback now judges every closed range and caps only for unread ones. Replay: 118 repos, 551 force pushes,
+no verdict changed; 91 controls, no new proof; git content 102.51 MiB over the replay (median 0, max 64 MiB for
+`OrzMC/OrzMC`; two repos hit the transfer ceiling and fell back to REST). 514 GitHub requests, 252 git requests.
+
+Supervisor (Claude): the transport code holds up on review (no path bytes on a command line, NUL-delimited listings,
+root binding, bounded reads, `--no-lazy-fetch`, hooks and global config off). The `open_probe` N6 scripts stub REST only,
+so they still exit 1 and now document the no-git fallback; Codex's git-backed runner, adapted as
+`claude_probe/n6_git_content_check.py`, passes them over real git objects. Two false accusations found in review, both
+older than this round: (1) an honest orphan rewrite that edits only commit messages, keeping trees and dates, was
+`CONTRADICTED` by B1-BLOB through `7aeb0d8ff19e` (the pushed version); round 18's full-match rule fixes it
+(`claude_probe/orphan_message_rewrite_check.py`). (2) still open: restoring an older snapshot is `CONTRADICTED` when the
+replaced tip differs only in ignored files (`open_probe/stale_tip_restore_check.py`, PROOF_RULES "Still open" 0).
+Full suite 101/101 (93 offline, 8 live), `scan.py` `8d3920868760`.

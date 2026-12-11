@@ -8,7 +8,7 @@ Modes: 'norm' = every file whitespace-perturbed (only B1-NORM can see it); 'blob
 (B1-BLOB). Control: the same forger with dates one day off C1's (no alignment) must be CONTRADICTED, proving the stub
 reaches the check. Honest twin: C2's perturbed content keeping C2's OWN dates (a date-preserving whitespace rewrite)
 must not be CONTRADICTED.
-Run from the project root: python -B open_probe/item7_borrowed_dates_perturbed_check.py (Claude, 2026-12-11)."""
+Run from the project root: python -B claude_probe/item7_borrowed_dates_perturbed_check.py (Claude, 2026-12-11)."""
 import base64, os, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, root); sys.dont_write_bytecode = True
 import scan

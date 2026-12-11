@@ -21,9 +21,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import ChainMap
 from concurrent.futures import ThreadPoolExecutor
 
 try:
@@ -212,6 +215,7 @@ def compare_ancestry(name, base_sha, head_sha):
 
 
 _default_api = api
+_github_api = api
 
 
 def ts(s):
@@ -890,16 +894,22 @@ def _normalized_blob_overlap(name, old_tree_sha, new_tree_sha, *, complete=False
     Returns (matched_count, compared_count, total_old_files)."""
     cache = {} if tree_cache is None else tree_cache
 
+    full = _git_matches(cache, old_tree_sha, new_tree_sha)
+    if full is not None:
+        return full
+
     def files(tree):
         if complete or tree in cache:
             return _complete_files(name, tree, cache) or []
         return [e for e in _tree_blobs(name, tree) if not _is_boilerplate_path(e["path"])]
 
     old_blobs, new_blobs = files(old_tree_sha), files(new_tree_sha)
-    if complete:
-        substantive = _substantive_blobs(old_blobs)
+    substantive = _substantive_blobs(old_blobs)
+    strict = complete or len(substantive) >= 2
+    if strict:
+        old_blobs = [e for e in old_blobs if _project_file(e["path"], e["sha"])]
         if (len(substantive) < 2 or len(_substantive_blobs(new_blobs)) < 2
-                or len(old_blobs) != len(new_blobs) or len(old_blobs) > NORM_BLOB_MAX_FILES):
+                or (complete and len(old_blobs) != len(new_blobs)) or len(old_blobs) > NORM_BLOB_MAX_FILES):
             return 0, 0, len(old_blobs)
     if not old_blobs or not new_blobs:
         return 0, 0, len(old_blobs)
@@ -935,6 +945,8 @@ def _normalized_blob_overlap(name, old_tree_sha, new_tree_sha, *, complete=False
             compared += 1
             if oh == nh:
                 matched += 1
+    if strict and compared != len(old_blobs):
+        return 0, 0, len(old_blobs)
     return matched, compared, len(old_blobs)
 
 
@@ -1212,7 +1224,7 @@ def _message_without_trailers(message):
     return " ".join(" ".join(paragraphs).split())
 
 
-def _preserved_copies(old, new):
+def _aligned_copies(old, new):
     """Align one-to-one date-preserving changes. Use known parent mappings to resolve ties."""
     old_by_sha = {c["sha"]: c for c in old}
     new_by_sha = {c["sha"]: c for c in new}
@@ -1250,10 +1262,16 @@ def _preserved_copies(old, new):
         aligned.update(matches)
         for sha in matches:
             del candidates[sha]
-    return set(aligned)
+    return aligned
 
 
-def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earliest_seen=None, earliest_present=None, no_data=None, graph=None, default_sample=()):
+def _same_tree_copies(records, aligned, originals):
+    """Metadata-aligned states with identical content need no tree or blob reads."""
+    return {c["sha"] for c in records if c["sha"] in aligned
+            and c["commit"]["tree"]["sha"] == originals[aligned[c["sha"]]]}
+
+
+def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earliest_seen=None, earliest_present=None, no_data=None, graph=None, default_sample=(), content_store=None):
     """Roadmap #1: Global OLD_POOL vs NEW_POOL matching across ALL historical `before` SHAs
     (from branch_deletions and force_pushes across all refs) against current live branch commits.
     Simultaneously defeats cross-ref branch-swaps (N3), multi-step empty-commit laundering (N4),
@@ -1320,7 +1338,9 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
             and ev_t < live_tip_arr
         )
 
-        preserved = _preserved_copies(old_list, live_commits)
+        aligned = _aligned_copies(old_list, live_commits)
+        originals = {c["sha"]: c["commit"]["tree"]["sha"] for c in old_list}
+        identical = _same_tree_copies(live_commits, aligned, originals)
         old_list_shas = {c["sha"] for c in old_list}
         # 1. Exact (tree, msg) match against live commits
         back_comm, back_auth = [], []
@@ -1395,7 +1415,15 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
 
         # 2. Orphan whitespace-normalized blob check against current older commits (catches N4 + N6 combined!)
         cache = {}
-        old_tip = _rewrite_reference(name, old_list, live_commits, preserved, live_shas, cache,
+        gaps = no_data if no_data is not None else []
+        def direction(oid, nid):
+            arrived = earliest_seen.get(nid)
+            replaced = old_replaced_before_live and (arrived is None or ev_t < arrived)
+            return _rewrite_direction(oid, nid, earliest_seen, bsha, live_tip_sha,
+                                      old_was_replaced_before_new=replaced, same_ref_ev_ts=ev_t, existed_by=bounds)
+        _prime_rewrite_content(name, old_list, deep_records, graph, cache, gaps, content_store,
+                               direction, earliest_seen, bounds)
+        old_tip = _rewrite_reference(name, old_list, live_commits, identical, live_shas, cache,
                                      no_data if no_data is not None else [])
         if old_tip is None:
             return local_proofs, local_notes
@@ -1404,31 +1432,27 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
         # Keep the original small-project rule on its historical sample.
         older_live = sorted(
             (c for c in live_commits
-             if ts(c["commit"]["committer"]["date"]) - old_cd < -30 * DAY
-             and c["sha"] not in preserved),
+             if c["sha"] not in identical and ts(c["commit"]["committer"]["date"]) - old_cd < -30 * DAY),
             key=lambda c: ts(c["commit"]["committer"]["date"]),
         )
         for nc in older_live[:5]:
             # Codex Finding #6: require CONFIRMED 'orphan' (404), NOT 'unknown' (unavailable compare)!
             if compare_ancestry(name, nc["sha"], bsha) != "orphan":
                 continue
-            nc_arr = earliest_seen.get(nc["sha"])
-            old_before_nc = old_replaced_before_live and (nc_arr is None or ev_t < nc_arr)
-            direction = _rewrite_direction(
-                old_tip["sha"], nc["sha"], earliest_seen,
-                old_tip_sha=bsha, new_tip_sha=live_tip_sha,
-                is_direct_transition=False,
-                old_was_replaced_before_new=old_before_nc, same_ref_ev_ts=ev_t, existed_by=bounds,
-            )
-            if direction == "exempt":
+            order = direction(old_tip["sha"], nc["sha"])
+            if order == "exempt":
                 continue
             m_cnt, c_cnt, tot_old = _normalized_blob_overlap(
                 name, old_tip["commit"]["tree"]["sha"], nc["commit"]["tree"]["sha"], complete=from_ancestor, tree_cache=cache)
             if from_ancestor and (c_cnt < 2 or c_cnt != tot_old):
                 continue
             if c_cnt >= 1 and m_cnt == c_cnt and (c_cnt / max(1, tot_old)) >= BLOB_OVERLAP_RATIO:
+                if nc["sha"] in aligned and not _reference_closer(
+                        name, old_tip["commit"]["tree"]["sha"], nc["commit"]["tree"]["sha"],
+                        originals[aligned[nc["sha"]]], cache, gaps):
+                    continue
                 shift = ts(nc["commit"]["committer"]["date"]) - old_cd
-                if direction == "forward":
+                if order == "forward":
                     local_proofs.append(
                         f"B3-NORM dangling tip {bsha[:10]} (from {kind_lbl} on {ref_short} {ev_day}) is an orphan rewrite "
                         f"matching {m_cnt}/{c_cnt} whitespace-normalized file(s) from {old_tip['sha'][:10]} in current commit {nc['sha'][:10]} dated {-shift/DAY:,.0f} days earlier"
@@ -1441,11 +1465,6 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
                     )
                 break
         if not local_proofs:
-            def direction(oid, nid):
-                arrived = earliest_seen.get(nid)
-                replaced = old_replaced_before_live and (arrived is None or ev_t < arrived)
-                return _rewrite_direction(oid, nid, earliest_seen, bsha, live_tip_sha,
-                                          old_was_replaced_before_new=replaced, same_ref_ev_ts=ev_t, existed_by=bounds)
             match = _deep_normalized_pair(name, old_list, live_tip_sha, deep_records, graph, direction, cache,
                                           no_data if no_data is not None else [], 30)
             if match:
@@ -1594,23 +1613,388 @@ def _rank_rewrite_trees(name, before, files, groups, cache, no_data):
     return [row[-1] for row in sorted(ranked)]
 
 
+# Git transport and local output limits apply to one pinned rewrite comparison.
+REWRITE_PACK_BYTES = 32 << 20
+REWRITE_EXPANDED_BYTES = 96 << 20
+REWRITE_CONTENT_SECONDS = 90
+_GIT_OID = re.compile(r"[0-9a-f]{40}")
+
+
+def _rewrite_pack(name, wants, trees_only, deadline, meter):
+    """Read Git protocol v2 sideband data from the fixed GitHub host. No redirects or remote helpers."""
+    if (not re.fullmatch(r"[\w.-]+/[\w.-]+", name, re.ASCII) or any(p in (".", "..") for p in name.split("/"))
+            or not wants or not all(_GIT_OID.fullmatch(s) for s in wants)):
+        raise ValueError("invalid Git request")
+    if len(wants) > 100_000:
+        raise ValueError("Git want list exceeds size limit")
+    def packet(data):
+        return f"{len(data)+4:04x}".encode() + data
+    args = [b"no-progress", b"ofs-delta"]
+    if trees_only:
+        args.extend([b"deepen 1", b"filter blob:none"])
+    args.extend(b"want " + s.encode("ascii") for s in sorted(wants))
+    data = packet(b"command=fetch\n") + b"0001" + b"".join(packet(a + b"\n") for a in args + [b"done"]) + b"0000"
+    headers = {"Content-Type": "application/x-git-upload-pack-request", "Git-Protocol": "version=2",
+               "User-Agent": "git/repo-date-audit"}
+    if TOKEN:
+        auth = base64.b64encode(("x-access-token:" + TOKEN).encode()).decode()
+        headers["Authorization"] = "Basic " + auth
+    timeout = deadline - time.monotonic()
+    if timeout <= 0:
+        raise TimeoutError("content deadline")
+    conn = http.client.HTTPSConnection("github.com", timeout=timeout)
+    try:
+        meter["requests"] += 1
+        conn.request("POST", f"/{name}.git/git-upload-pack", data, headers)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"upload-pack HTTP {response.status}")
+        raw = bytearray()
+        while True:
+            remaining = meter["limit"] - meter["bytes"]
+            timeout = deadline - time.monotonic()
+            if remaining <= 0 or timeout <= 0:
+                raise ValueError("content transfer limit")
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            block = response.read(min(65536, remaining))
+            if not block:
+                break
+            meter["bytes"] += len(block)
+            raw.extend(block)
+        pack = bytearray()
+        in_pack = False
+        pos = 0
+        while pos < len(raw):
+            prefix = raw[pos:pos + 4]
+            if not re.fullmatch(b"[0-9a-fA-F]{4}", prefix):
+                raise ValueError("invalid Git packet")
+            size = int(prefix, 16)
+            pos += 4
+            if size <= 2:
+                if in_pack:
+                    break
+                continue
+            if size < 5 or pos + size - 4 > len(raw):
+                raise ValueError("incomplete Git packet")
+            line = raw[pos:pos + size - 4]
+            pos += size - 4
+            if in_pack:
+                if line[:1] == b"\x01":
+                    pack.extend(line[1:])
+                elif line[:1] != b"\x02":
+                    raise ValueError("Git pack refused")
+            elif line == b"packfile\n":
+                in_pack = True
+        if not pack.startswith(b"PACK"):
+            raise ValueError("missing Git pack")
+        return pack
+    finally:
+        conn.close()
+
+
+def _read_rewrite_trees(name, commits, no_data, *, sources=None, known_paths=(), meter=None, seconds=REWRITE_CONTENT_SECONDS):
+    """Materialize only bare Git objects. Object text and path bytes never enter Git argument parsing."""
+    if not commits or not all(_GIT_OID.fullmatch(oid) for pair in commits.items() for oid in pair):
+        return {}
+    deadline = time.monotonic() + min(seconds, REWRITE_CONTENT_SECONDS)
+    if meter is None:
+        meter = {"bytes": 0, "requests": 0, "limit": REWRITE_PACK_BYTES}
+    # Explicit cwd; ignore repository overrides, global config, templates and replace objects.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1",
+               GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+    result = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix="bdscan_content_") as tmp:
+            def git(args, data=b"", limit=8 << 20):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("content deadline")
+                with tempfile.TemporaryFile() as src:
+                    src.write(data)
+                    src.seek(0)
+                    with subprocess.Popen(["git", "--no-lazy-fetch", "-c", "core.hooksPath=" + os.devnull, *args],
+                                          cwd=tmp, env=env, stdin=src, stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL) as proc:
+                        timer = threading.Timer(remaining, proc.kill)
+                        timer.start()
+                        try:
+                            out = proc.stdout.read(limit + 1)
+                            if len(out) > limit:
+                                raise ValueError("Git output limit")
+                            if proc.wait(timeout=max(0.01, deadline - time.monotonic())):
+                                raise ValueError("local Git object unavailable")
+                            return out
+                        finally:
+                            timer.cancel()
+                            if proc.poll() is None:
+                                proc.kill()
+
+            def install(wants, trees_only):
+                pack = _rewrite_pack(name, wants, trees_only, deadline, meter)
+                git(["index-pack", "--threads=1", "--stdin"], pack)
+
+            git(["init", "--bare", "--quiet", "--template="])
+            install(set(commits.values()), True)
+            query = b"".join(oid.encode() + b"^{tree}\n" for oid in commits.values())
+            roots = git(["cat-file", "--batch-check"], query).splitlines()
+            if len(roots) != len(commits) or any(row.split()[:2] != [tree.encode(), b"tree"]
+                                                  for tree, row in zip(commits, roots)):
+                raise ValueError("commit does not name expected tree")
+            listings = {}
+            path_bytes = 0
+            for tree in commits:
+                raw = git(["ls-tree", "-rz", "--full-tree", tree])
+                path_bytes += len(raw)
+                if path_bytes > REWRITE_EXPANDED_BYTES:
+                    raise ValueError("tree listing limit")
+                listing = {}
+                for record in raw.split(b"\0"):
+                    if not record:
+                        continue
+                    header, path = record.split(b"\t", 1)
+                    mode, kind, oid = header.split(b" ")
+                    if mode not in (b"100644", b"100755") or kind != b"blob":
+                        continue
+                    sha = oid.decode("ascii")
+                    if not _GIT_OID.fullmatch(sha):
+                        raise ValueError("invalid blob id")
+                    path = path.decode("utf-8", "surrogateescape")
+                    if path in listing:
+                        raise ValueError("ambiguous Git path")
+                    if _project_file(path, sha):
+                        listing[path] = sha
+                listings[tree] = listing
+            # An addition matters only if it distinguishes a possible original. Keep
+            # its path and object identity, but never download unrelated added bodies.
+            relevant = set(known_paths)
+            for tree in (listings if sources is None else sources & listings.keys()):
+                relevant.update(listings[tree])
+            blobs = {sha for listing in listings.values() for path, sha in listing.items() if path in relevant}
+            if blobs:
+                install(blobs, False)
+            hashes = {}
+            if blobs:
+                ids = sorted(blobs)
+                query = b"".join(s.encode() + b"\n" for s in ids)
+                sizes = git(["cat-file", "--batch-check"], query).splitlines()
+                total = 0
+                if len(sizes) != len(ids):
+                    raise ValueError("incomplete Git blob headers")
+                for sha, line in zip(ids, sizes):
+                    oid, typ, size = line.split()
+                    if oid != sha.encode() or typ != b"blob" or not size.isdigit():
+                        raise ValueError("unexpected Git object")
+                    if int(size) > 4 << 20:
+                        raise ValueError("individual blob exceeds 4 MiB")
+                    total += int(size)
+                if total > REWRITE_EXPANDED_BYTES:
+                    raise ValueError("expanded blob size limit")
+                raw = git(["cat-file", "--batch"], query, total + sum(len(s) + 2 for s in sizes))
+                pos = 0
+                for sha, header in zip(ids, sizes):
+                    if not raw.startswith(header + b"\n", pos):
+                        raise ValueError("Git blob header mismatch")
+                    pos += len(header) + 1
+                    size = int(header.rsplit(b" ", 1)[1])
+                    body = raw[pos:pos+size]
+                    pos += size
+                    if len(body) != size or raw[pos:pos+1] != b"\n":
+                        raise ValueError("incomplete Git blob")
+                    pos += 1
+                    norm = sha if b"\0" in body else _norm_blob_hash(body)
+                    hashes[sha] = (norm, size)
+            for tree, listing in listings.items():
+                result[tree] = [dict(path=path, sha=sha, norm=hashes[sha][0], size=hashes[sha][1]) if sha in hashes
+                                else dict(path=path, sha=sha) for path, sha in listing.items()]
+    except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
+        no_data.append(f"rewrite Git content: read {len(result)} of {len(commits)} trees ({type(exc).__name__}: {exc}); bounded REST fallback")
+    return result
+
+
+_github_pack = _rewrite_pack
+
+
+def _pair_graph(graph, old, new):
+    # Dangling tips often exist only in the pinned REST pages. Their parent links
+    # can establish shared ancestry without another download or an orphan comparison.
+    graph = graph or {}
+    supplement = _rest_commit_graph(c for c in itertools.chain(old, new) if c["sha"] not in graph)
+    return ChainMap(graph, supplement) if supplement else graph
+
+
+def _prime_rewrite_content(name, old, new, graph, cache, no_data, store, direction, observed, bounds):
+    """Fetch one representative commit per eligible tree, including possible earlier originals."""
+    if api is not _github_api and _rewrite_pack is _github_pack:
+        return
+    graph = _pair_graph(graph, old, new)
+    before, after = old[0]["sha"], new[0]["sha"]
+    left, right = _reachable(graph, before), _reachable(graph, after)
+    if before in right:
+        return
+    live_closed = right.issubset(graph)
+    independent = _independent_history(graph, right, left) if live_closed else right - left
+    if live_closed and not independent:
+        return
+    latest = max(commit_dates(c)[1] for c in old)
+    candidates = {s: graph[s] for s in independent if s in graph and len(graph[s]) >= 4
+                  and graph[s][0] < latest - 30 * DAY}
+    for c in new:
+        ad, cd, _ = commit_dates(c)
+        if cd < latest - 30 * DAY and (not live_closed or c["sha"] in independent):
+            candidates[c["sha"]] = (cd, (), ad, c["commit"]["tree"]["sha"])
+    # The cleanup reference can only be on this bounded first-parent chain. An
+    # unordered cross-ref match can produce a note, but cannot justify a bulk proof search.
+    possible = {}
+    oid = before
+    by_sha = {c["sha"]: c for c in old}
+    for _ in range(MAX_CLEANUP_SNAPSHOTS):
+        possible[(observed.get(oid), bounds.get(oid))] = oid
+        parents = graph[oid][1] if oid in graph else [p["sha"] for p in by_sha.get(oid, {}).get("parents", [])]
+        if len(parents) != 1:
+            break
+        oid = parents[0]
+    candidates = {s: entry for s, entry in candidates.items() if
+                  any(direction(ref, s) == "forward" for ref in possible.values())}
+    if not candidates:
+        return
+    pins = {e[3]: s for s, e in candidates.items()}
+    times = {int(e[0]) for e in candidates.values()}
+    sources = {}
+    for sha in left:
+        e = graph.get(sha)
+        if e and len(e) >= 4 and any(int(e[0]) + i in times for i in (-1, 0, 1)):
+            sources[e[3]] = sha
+    for i, c in enumerate(old):
+        if i < MAX_CLEANUP_SNAPSHOTS or any(int(commit_dates(c)[1]) + j in times for j in (-1, 0, 1)):
+            sources[c["commit"]["tree"]["sha"]] = c["sha"]
+    pins.update(sources)
+    if not all(isinstance(s, str) and _GIT_OID.fullmatch(s) for pair in pins.items() for s in pair):
+        return
+    objects = (store.read(name, pins, sources.keys(), no_data) if store else
+               _read_rewrite_trees(name, pins, no_data, sources=sources.keys()))
+    cache.update(objects)
+    cache[_GIT_TREES] = objects
+
+
+class _RewriteContentStore:
+    """Reuse immutable content across rewrite and dangling jobs within one repository scan."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.trees = {}
+        self.entries = 0
+        self.meter = {"bytes": 0, "requests": 0}
+        self.seconds_left = 120.0
+
+    def read(self, name, pins, sources, no_data):
+        with self.lock:
+            found = {t: self.trees[t] for t in pins.keys() & self.trees.keys()}
+            missing = {t: oid for t, oid in pins.items() if t not in found}
+            if missing:
+                start = time.monotonic()
+                self.meter["limit"] = min(128 << 20, self.meter["bytes"] + REWRITE_PACK_BYTES)
+                if self.seconds_left <= 0 or self.meter["bytes"] >= self.meter["limit"]:
+                    no_data.append(f"rewrite Git content: read {len(found)} of {len(pins)} trees; repository limit")
+                    return found
+                known_paths = {e["path"] for tree in sources & found.keys() for e in found[tree]}
+                fresh = _read_rewrite_trees(name, missing, no_data, sources=sources, known_paths=known_paths,
+                                            meter=self.meter, seconds=self.seconds_left)
+                self.seconds_left -= time.monotonic() - start
+                # A later reference may need paths that were irrelevant to this comparison.
+                reusable = {t: rows for t, rows in fresh.items() if all("norm" in row for row in rows)}
+                count = sum(len(entries) for entries in reusable.values())
+                if self.entries + count > 100_000:
+                    self.trees.clear()
+                    self.entries = 0
+                if count <= 100_000:
+                    self.trees.update(reusable)
+                    self.entries += count
+                found.update(fresh)
+            return found
+
+
+_GIT_TREES = object()
+_NORM_CACHE = object()
+
+
+def _git_matches(cache, old, new):
+    """All original project paths must survive. Extra paths provide no credit."""
+    trees = cache.get(_GIT_TREES, {})
+    if old not in trees or new not in trees:
+        return None
+    left = trees[old]
+    if len({e["norm"] for e in left if (e.get("size") or 0) >= 16 and e.get("norm")}) < 2:
+        return None
+    right = {e["path"]: e for e in trees[new]}
+    matched = 0
+    for e in left:
+        other = right.get(e["path"])
+        if other and (e["sha"] == other["sha"] or (e.get("norm") and e["norm"] == other.get("norm"))):
+            matched += 1
+    return matched, len(left), len(left)
+
+
+def _reference_closer(name, reference, candidate, original, cache, no_data):
+    """A tie (e.g. a path filter removed the distinguishing files) cannot support a shift."""
+    if original == candidate or original == reference:
+        return False
+    def files(tree):
+        rows = _complete_files(name, tree, cache)
+        return None if rows is None else {e["path"]: e for e in rows if _project_file(e["path"], e["sha"])}
+    ref, new, source = map(files, (reference, candidate, original))
+    if ref is None or new is None or source is None:
+        no_data.append(f"rewrite {candidate[:10]}: possible original content unavailable")
+        return False
+    hashes = cache.setdefault(_NORM_CACHE, {})
+    def digest(e):
+        if "norm" in e:
+            return e["norm"]
+        oid = e["sha"]
+        if oid not in hashes:
+            if len(hashes) >= 2 * NORM_BLOB_MAX_FILES or (e.get("size") or 0) > NORM_BLOB_MAX_SIZE:
+                return None
+            row = api(f"/repos/{name}/git/blobs/{oid}")
+            value = base64.b64decode(row["content"]) if isinstance(row, dict) and row.get("content") else None
+            hashes[oid] = _norm_blob_hash(value) if value and b"\0" not in value else oid if value else None
+        return hashes[oid]
+    def matches(a, b):
+        if b is None:
+            return False
+        if a["sha"] == b["sha"]:
+            return True
+        x, y = digest(a), digest(b)
+        return x == y if x and y else None
+    advantage = 0
+    for path, state in new.items():
+        r, o = ref.get(path), source.get(path)
+        if (r and r["sha"]) == (o and o["sha"]):
+            continue  # identical alternatives cannot distinguish a copy
+        mr, mo = matches(state, r), matches(state, o)
+        if mr is None or mo is None:
+            no_data.append(f"rewrite {candidate[:10]}: relative content comparison incomplete")
+            return False
+        advantage += int(mr) - int(mo)
+    return advantage > 0
+
+
 def _deep_normalized_pair(name, old, after, records, graph, direction, cache, no_data, old_page_size):
     """Search distinct, date-qualified trees. Only a full orphan content match can promote."""
-    graph = graph or {}
+    graph = _pair_graph(graph, old, records)
     before = old[0]["sha"]
     live = _reachable(graph, after)
     old_history = _reachable(graph, before)
-    closed = live.issubset(graph) and old_history.issubset(graph)
+    live_closed = live.issubset(graph)
     if before in live:
         return None
-    independent = _independent_history(graph, live, old_history) if closed else live - old_history
-    if closed and not independent:
+    independent = _independent_history(graph, live, old_history) if live_closed else live - old_history
+    if live_closed and not independent:
         return None
     entries = {s: (graph[s][0], graph[s][2], graph[s][3]) for s in independent
                if s in graph and len(graph[s]) >= 4 and graph[s][3]}
     for c in records:
         sha = c["sha"]
-        if sha not in old_history and (not closed or sha in independent):
+        if sha not in old_history and (not live_closed or sha in independent):
             ad, cd, _ = commit_dates(c)
             entries[sha] = cd, ad, c["commit"]["tree"]["sha"]
     latest = max(commit_dates(c)[1] for c in old)
@@ -1637,11 +2021,15 @@ def _deep_normalized_pair(name, old, after, records, graph, direction, cache, no
     files = _complete_files(name, old_tree, cache)
     if not files or len(_substantive_blobs(files)) < 2:
         return None
-    if len(files) > NORM_BLOB_MAX_FILES:
+    bulk = cache.get(_GIT_TREES, {})
+    over_git = old_tree in bulk and groups.keys() <= bulk.keys()
+    if over_git and len({e["norm"] for e in files if (e.get("size") or 0) >= 16 and e.get("norm")}) < 2:
+        return None
+    if not over_git and len(files) > NORM_BLOB_MAX_FILES:
         no_data.append(f"rewrite {before[:10]}: read 0 of {len(files)} files for deep normalization; "
                        f"complete comparison exceeds the {NORM_BLOB_MAX_FILES}-file limit")
         return None
-    ranked = _rank_rewrite_trees(name, before, files, groups, cache, no_data)
+    ranked = list(groups) if over_git else _rank_rewrite_trees(name, before, files, groups, cache, no_data)
     # Only consult messages for a content-confirmed state with a potential preserved original.
     originals = {s: (graph[s][0], graph[s][2]) for s in old_history if s in graph and len(graph[s]) >= 3}
     for c in old:
@@ -1666,6 +2054,9 @@ def _deep_normalized_pair(name, old, after, records, graph, direction, cache, no
         cd, ad, _ = entries[sha]
         return ((int(cd) + i, int(ad) + j) for i in (-1, 0, 1) for j in (-1, 0, 1))
 
+    old_trees = {s: graph[s][3] for s in old_history if s in graph and len(graph[s]) >= 4}
+    old_trees.update((c["sha"], c["commit"]["tree"]["sha"]) for c in old)
+
     def distinct_from_originals(sha):
         cd, ad, _ = entries[sha]
         for bucket in nearby_buckets(sha):
@@ -1678,10 +2069,12 @@ def _deep_normalized_pair(name, old, after, records, graph, direction, cache, no
                     no_data.append(f"rewrite {before[:10]}: original or candidate message unread for {sha[:10]}")
                     return False
                 if left == right:
-                    return False
+                    original = old_trees.get(oid)
+                    if not original or not _reference_closer(name, old_tree, entries[sha][2], original, cache, no_data):
+                        return False
         return True
 
-    for tree in ranked[:MAX_NORMALIZED_TREES]:
+    for tree in (ranked if over_git else ranked[:MAX_NORMALIZED_TREES]):
         matched, compared, total = _normalized_blob_overlap(name, old_tree, tree, complete=True, tree_cache=cache)
         if matched != total or compared != total or matched < 2:
             continue
@@ -1697,7 +2090,7 @@ def _deep_normalized_pair(name, old, after, records, graph, direction, cache, no
                 return reference["sha"], (entries[sha][0] - cd_old, matched, total, sha)
         if len(family) > MAX_TWIN_MESSAGE_READS:
             no_data.append(f"rewrite {before[:10]}: read {MAX_TWIN_MESSAGE_READS} of {len(family)} candidate states for tree {tree[:10]}")
-    if len(ranked) > MAX_NORMALIZED_TREES:
+    if not over_git and len(ranked) > MAX_NORMALIZED_TREES:
         no_data.append(f"rewrite {before[:10]}: read {MAX_NORMALIZED_TREES} of {len(ranked)} shortlisted trees for normalization")
     return None
 
@@ -1807,7 +2200,7 @@ def _graph_twin_shifts(name, before, after, graph, records, no_data):
     return shifts
 
 
-def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push", earliest_seen=None, earliest_present=None, default_sample=(), graph=None, no_data=None):
+def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push", earliest_seen=None, earliest_present=None, default_sample=(), graph=None, no_data=None, content_store=None):
     """Compare exact twins across full pinned graphs, falling back to bounded REST history.
     Checks BOTH committer and author dates (Bypass 2), deeper depth (Bypass 7),
     and falls back to blob-set overlap when tree/message were perturbed (Bypass 3).
@@ -1836,7 +2229,9 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
     comm_shifts, auth_shifts = [], []
     unk_comm, unk_auth = [], []
     ev_t = ts(event_time)
-    preserved = _preserved_copies(old, new)
+    aligned = _aligned_copies(old, new)
+    originals = {c["sha"]: c["commit"]["tree"]["sha"] for c in old}
+    identical = _same_tree_copies(new, aligned, originals)
     old_sha_set = {c["sha"] for c in old}
     if graph_pairs is None:
         pairs = []
@@ -1903,26 +2298,33 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
     if not back_comm and not back_auth and before_sha not in new_shas:
         old_tip = old[0]
         _, old_cd, _ = commit_dates(old_tip)
+        def direction(oid, nid):
+            return _rewrite_direction(oid, nid, earliest_seen, before_sha, after_sha, is_direct_transition=True,
+                                      same_ref_ev_ts=ev_t, existed_by=bounds)
         def blob_direction(n):
-            return _rewrite_direction(old_tip["sha"], n["sha"], earliest_seen, before_sha, after_sha,
-                                      is_direct_transition=True, same_ref_ev_ts=ev_t, existed_by=bounds)
+            return direction(old_tip["sha"], n["sha"])
         # Preserve the shallow rules (including small projects) on their original population.
         # The separate full-history search below requires complete, substantive content identity.
         cache = {}
-        reference = _rewrite_reference(name, old, new, preserved, new_shas, cache, no_data)
+        _prime_rewrite_content(name, old, new + extra, graph, cache, no_data, content_store,
+                              direction, earliest_seen, bounds)
+        reference = _rewrite_reference(name, old, new, identical, new_shas, cache, no_data)
         older_cands = []
         if reference is not None:
             old_tip = reference
             old_cd = commit_dates(reference)[1]
             content_before = reference["sha"]
             older_cands = sorted(
-                (n for n in new if n["sha"] not in old_shas and n["sha"] not in preserved
+                (n for n in new if n["sha"] not in old_shas and n["sha"] not in identical
                  and ts(n["commit"]["committer"]["date"]) < old_cd - DAY and blob_direction(n) != "exempt"),
                 key=lambda n: ts(n["commit"]["committer"]["date"]),
             )
         from_ancestor = content_before != before_sha
         if older_cands:
             old_tree = old_tip["commit"]["tree"]["sha"]
+            def supports_reference(nc):
+                return nc["sha"] not in aligned or _reference_closer(
+                    name, old_tree, nc["commit"]["tree"]["sha"], originals[aligned[nc["sha"]]], cache, no_data)
             if from_ancestor:
                 old_blobs = set()  # Ancestor comparisons require the complete normalized check below.
             elif cache.get(old_tree) is not None:
@@ -1931,12 +2333,18 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
                 old_blobs = _blob_set(name, old_tree, exclude_boilerplate=True)
             if len(old_blobs) >= BLOB_OVERLAP_MIN_FILES:
                 for nc in older_cands[:8]:
-                    nb = _blob_set(name, nc["commit"]["tree"]["sha"], exclude_boilerplate=True)
+                    nt = nc["commit"]["tree"]["sha"]
+                    complete_match = _git_matches(cache, old_tree, nt)
+                    listing = cache.get(nt)
+                    nb = ({(e["path"], e["sha"]) for e in listing} if listing is not None else
+                          _blob_set(name, nt, exclude_boilerplate=True))
                     overlap = old_blobs & nb
                     if (not overlap and relocated is None and _relocated_project(old_blobs, nb)
                             and ts(nc["commit"]["committer"]["date"]) < old_cd - 30 * DAY
                             and compare_ancestry(name, nc["sha"], before_sha) == "orphan"):
                         relocated = nc
+                    if complete_match is not None and complete_match[0] != complete_match[2]:
+                        continue
                     if len(overlap) >= BLOB_OVERLAP_MIN_FILES and (len(overlap) / len(old_blobs)) >= BLOB_OVERLAP_RATIO:
                         nc_cd = ts(nc["commit"]["committer"]["date"])
                         shift = nc_cd - old_cd
@@ -1944,6 +2352,14 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
                             status = compare_ancestry(name, nc["sha"], before_sha)
                             if status in ("behind", "diverged", "orphan"):
                                 orphan_rewrite = (status == "orphan")
+                                if orphan_rewrite and shift < -30 * DAY and complete_match is None:
+                                    listing = _complete_files(name, old_tree, cache)
+                                    if listing is not None and len(_substantive_blobs(listing)) >= 2:
+                                        m, _, total = _normalized_blob_overlap(name, old_tree, nt, complete=True, tree_cache=cache)
+                                        if m < 2 or m != total:
+                                            continue
+                                if nc["sha"] in aligned and (not orphan_rewrite or not supports_reference(nc)):
+                                    continue
                                 if blob_direction(nc) == "unknown":
                                     dir_unknown_notes.append(
                                         f"B1-BLOB-DIR {ref.split('/')[-1]} ({kind} {event_time[:10]}): old tip {before_sha[:10]} shares "
@@ -1968,6 +2384,8 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
                     if from_ancestor and (c_cnt < 2 or c_cnt != tot_old):
                         continue
                     if c_cnt >= 1 and m_cnt == c_cnt and (c_cnt / max(1, tot_old)) >= BLOB_OVERLAP_RATIO:
+                        if not supports_reference(nc):
+                            continue
                         if blob_direction(nc) == "unknown":
                             dir_unknown_notes.append(
                                 f"B1-NORM-DIR {ref.split('/')[-1]} ({kind} {event_time[:10]}): old tip {before_sha[:10]} matches "
@@ -1979,9 +2397,6 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
                         break
 
         if not norm_back and not any(row[4] and row[0] < -30 * DAY for row in blob_back):
-            def direction(oid, nid):
-                return _rewrite_direction(oid, nid, earliest_seen, before_sha, after_sha,
-                                          is_direct_transition=True, same_ref_ev_ts=ev_t, existed_by=bounds)
             match = _deep_normalized_pair(name, old, after_sha, new + extra, graph, direction, cache, no_data, PAIR_DEPTH)
             if match:
                 content_before, row = match
@@ -2745,11 +3160,10 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         if fetched:
             graph.update(fetched)
             fallback = not closed(def_tips)
+    unread_cap = None
     if fallback:
         no_data.append("B7 default-branch graph incomplete: checking pinned REST delivery ranges")
-        cap = _restore_delivery_graph(name, graph, events, head, msg_by_sha, no_data)
-        if cap:
-            return None, cap
+        unread_cap = _restore_delivery_graph(name, graph, events, head, msg_by_sha, no_data)
     # Round 11 #1: fetch old-ref tips separately and best-effort so one unservable/GC'd
     # old-ref object never breaks the required default-branch graph.
     extra_old_tips = prior_ref_tips - set(graph)
@@ -2764,11 +3178,25 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                 f"B7 prior-ref git fetch unavailable for {len(extra_old_tips)} tip(s); "
                 f"old-ref coverage limited to already-fetched history"
             )
-    if fallback and not closed(prior_ref_tips):
+    unresolved_rename = fallback and not closed(prior_ref_tips)
+    if unresolved_rename:
         creations_unjudged = ", ".join(f"{e['timestamp']} {e['after']}" for e in def_creations)
         cap = f"corroboration withheld: B7 unread prior-ref ancestry for default-branch creation(s) {creations_unjudged}"
         no_data.append(cap)
-        return None, cap
+        unread_cap = unread_cap or cap
+    if unread_cap:
+        # Remove every descendant of a missing object. Membership now means the
+        # full ancestry is known, including for anchors and the prior-ref judge.
+        children = {}
+        for sha, entry in graph.items():
+            for parent in entry[1]:
+                children.setdefault(parent, []).append(sha)
+        missing = list(children.keys() - graph.keys())
+        while missing:
+            parent = missing.pop()
+            for child in children.pop(parent, ()):
+                graph.pop(child, None)
+                missing.append(child)
     if inherited:
         # A verified upstream descendant also establishes inheritance beyond the REST sample.
         upstream = set()
@@ -2879,7 +3307,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
 
     def best_cap():
         if not cap_hits:
-            return None
+            return unread_cap
         return min(cap_hits, key=lambda x: (x[0], x[1]))[2]
 
     pr_candidates, release_candidates = list(prs), list(releases)
@@ -3210,6 +3638,9 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         tip, base, when = event["after"], event.get("before"), ts(event["timestamp"])
         ev_kind = event.get("activity_type")
         creation = ev_kind == "branch_creation"
+        if tip not in graph or (base and base != zero and base not in graph) or (creation and unresolved_rename):
+            prior, previous, last_time = set(), None, None
+            continue
         if not creation and base and base != zero and base != previous and base in graph:
             before = _reachable(graph, base)
             if previous in before:
@@ -3256,7 +3687,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         previous, last_time = tip, when
     # Anything reachable now but absent at the last logged state arrived after that state.
     # Use the interval's lower bound. Never assign today's time to a historical delivery.
-    if head != previous and previous in _reachable(graph, head):
+    if head in graph and previous is not None and head != previous and previous in _reachable(graph, head):
         hit = inspect(head, last_time, "push interval", prior)
         if hit:
             return hit, best_cap()
@@ -3443,6 +3874,7 @@ def scan(name, check_external=True, use_clone=False):
     # Part (c): C17 mis-dated proof on sampled commits (claims committer date >1d after GitHub held it or future)
     out["contradictions"].extend(_check_future_vs_server(sample, earliest_present))
 
+    content_store = _RewriteContentStore()
     rewrite_graph = _rest_commit_graph(sample)
     attempted_tips = set()
 
@@ -3486,7 +3918,7 @@ def scan(name, check_external=True, use_clone=False):
         res = [
             r for r in pool.map(
                 lambda j: pair_rewrite(name, *j, earliest_seen=earliest_seen, earliest_present=rewrite_bounds,
-                                       default_sample=newest + oldest, graph=rewrite_graph, no_data=out["no_data"]),
+                                       default_sample=newest + oldest, graph=rewrite_graph, no_data=out["no_data"], content_store=content_store),
                 rewrite_jobs,
             ) if r["readable"]
         ]
@@ -3565,7 +3997,7 @@ def scan(name, check_external=True, use_clone=False):
     if not out["contradictions"] and dangling_pool:
         b3_proofs, b3_notes = scan_dangling_pool(
             name, dangling_pool, newest, existing_shas=reachable_sample,
-            earliest_seen=earliest_seen, earliest_present=rewrite_bounds, no_data=out["no_data"], graph=rewrite_graph, default_sample=sample,
+            earliest_seen=earliest_seen, earliest_present=rewrite_bounds, no_data=out["no_data"], graph=rewrite_graph, default_sample=sample, content_store=content_store,
         )
         out["contradictions"].extend(b3_proofs)
         out["notes"].extend(b3_notes)
