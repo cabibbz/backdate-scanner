@@ -48,13 +48,14 @@ Clock: **S** GitHub server, **T** third party (registry, archive, release record
 | C14 | Copyright year in a license file after the claimed date (60-day tolerance) | **W** (author-written text) | A | Next year's copyright written in late December (covered by the tolerance) | Proof. Author-written: sound only because honest authors do not write years that have not started |
 | C15 | Docker base-image tag before it existed (180-day tolerance) | T | A | Distro codename tags exist during the development series | Proof. Debian and Ubuntu dated from series opening since 2026-12-09 (`mdoerges/debian-bookworm-php81`) |
 | C19 | GitHub Actions major tags and runner labels before release | T | A | Predictable names written early (the workflow would fail) | Proof. `macos-15` and `setup-uv` dates checked conservative against release records |
-| B1 / B2 | After a logged force-push or branch swap, a commit with the same tree and message reappears with its committer date moved back more than a day | S (event) + content identity | C | `git rebase --committer-date-is-author-date` after an earlier rebase | Proof. **0 of 58** same-tree-same-message pairs in 1,161 real force-pushes moved a date back |
+| B1 / B2 | After a logged force-push or branch swap, a commit with the same tree and message reappears with its author date moved back, or its committer date moved to more than a day before its own author date (shift from the first replaced commit with that tree) | S (event) + content identity | C | Restoring never-pushed originals after a rewrite that reset author dates (rare). A committer-only shift landing at or after the author date (undoing a rebase, `--committer-date-is-author-date`) is a note | Proof, narrowed 2026-12-11 (owner decision). **0 of 58** same-tree-same-message pairs in 1,161 real force-pushes moved a date back |
 | B1-AUTH | Same, author date moved back | S + content | C | None known (`--reset-author` moves dates later) | Proof |
-| B3 / B3-AUTH | Same, via the pool of deleted or replaced tips | S + content | C | Backports, resets to a parent, ties | Proof. Direction from GitHub arrival records only; tip arrival treated as an upper bound; ties and already-present commits excluded (2026-12-09) |
-| B1/B3-NORM, B1-BLOB | Orphan rewrite (compare 404) whose files match after whitespace normalization, or by blob, shifted more than 30 days | S + content | C | Boilerplate files (excluded); data files equal after normalization (field boundaries kept); **a date-preserving rewrite, where overlap paired two different changes** (preserved copies excluded since `859834fa4c8e`, `pbierkortte/co-repo-ci`) | Proof |
+| B3 / B3-AUTH | Same, via the pool of deleted or replaced tips | S + content | C | Backports, resets to a parent, ties; the B1 look-alikes | Proof, same narrowing as B1. Direction from GitHub arrival records only; tip arrival treated as an upper bound; ties and already-present commits excluded (2026-12-09) |
+| B1/B3-NORM, B1-BLOB | A rewrite whose files match the replaced history (by blob, or after whitespace normalization), dated more than 30 days before their first appearance there | S + content | C | Publishing a squash, then the full original history; copied or vendored files older than the repo; restoring never-pushed work | **Note** since 2026-12-11 (owner decision, Codex round 21): a replaced history shows when content was pushed, never that it did not exist earlier. Withholds `CORROBORATED` |
 
-Notes only, never proof: B6, B7, B8, B9, every `-DIR` variant, C11 (Python syntax), C16 (key upload),
-C18 rule 2, and C13 in test files.
+Notes only, never proof: B6, B7, B8, B9, every `-DIR` variant, B1-BLOB, B1-NORM, B3-NORM and the deep and relocation
+content matches (withhold `CORROBORATED`), committer-only restorations, C11 (Python syntax), C16 (key upload), C18 rule 2,
+and C13 in test files.
 
 ## The five patterns behind today's false accusations and evasions
 
