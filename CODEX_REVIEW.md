@@ -516,3 +516,28 @@ the guard to its purpose: skip the tip only when it is a cleanup snapshot (READM
 to the pre-round-16 tip comparison. Full suite 88/88 (80 offline, 8 live), `scan.py` `e753a19c24fa`. Also found in review:
 a whitespace-perturbed twin padded past 100 commits still evades the normalized match (`open_probe/n6_deep_padding_variant.py`;
 caught at 5 and 30 padding commits, missed at 120 and 250); the forger still lands on `UNSUPPORTED` via B7.
+
+## Round 17 (Codex closed item 11 and extended N6 pairing, 2026-12-11)
+
+Item 11: when the treeless fetch fails, B7 no longer checks only the first delivery. `_restore_delivery_graph` reads each
+logged delivery's own range through REST (paginated compare or pinned commit pages, 16 requests shared) and, once the
+ancestry is closed, sends it to the same judge as the git graph, at each event's own time. Any range it cannot close is
+named in `no_data` and withholds `CORROBORATED`; a partial read never produces `UNSUPPORTED`. N6 deep: `_deep_normalized_pair`
+searches date-qualified trees across the whole new history (graph `%T` plus pinned REST pages), ranks up to 32 distinct trees
+by identical blobs and size deltas (keyed hash for the sample), and normalizes at most 6. Replay: 118 repos, 551 force pushes,
+no verdict changed; 91 controls, no new proof; forced git outage on the 42 corroborated repos: 41 kept it (`EdgeGPT` capped:
+18 prior-ref tips unreadable). Fetch timing: `torvalds/linux` passed 768 MiB of commit data in 55 s without finishing, so an
+honest timeout is plausible. 337 GitHub requests.
+
+Supervisor (Claude): Codex caught a flaw in my item-11 probe: its 300 early commits spanned 50 days before their one push,
+so the graph control flagged that batch, not the late commit. Respaced to 1 hour (12.5 days); the control is still caught on
+the late commit. Item 11 passes my four variants (late commit bundled with 300 fresh ones, push 20 of 40, PR merge, force
+push): forger never `CORROBORATED`, honest twin keeps `CORROBORATED` when REST can close the ranges
+(`claude_probe/item11_variants_check.py`). The N6 deep fix closes padding depth (5 to 250) and up to 10 same-path decoys,
+but three cases stay open, none an accusation (the forger lands on `UNSUPPORTED` through B7): 40 decoys exhaust the
+32/6 budget (reported as `read N of M`, `open_probe/n6_decoy_variant.py`); one added file hides the twin past 100 commits
+because the deep search needs an identical path set; and, before and after this round, a whitespace-perturbed project of
+more than ~24 files is never proved, because the normalized match reads at most 12 files and needs half of the old tree
+(`open_probe/n6_shape_variant.py`). All three come from reading content through REST at 2 requests a file. The
+borrowed-dates lead (item 7) is confirmed on the blob and normalized paths and on the new deep path
+(`open_probe/item7_borrowed_dates_perturbed_check.py`). Full suite 95/95 (87 offline, 8 live), `scan.py` `7aeb0d8ff19e`.

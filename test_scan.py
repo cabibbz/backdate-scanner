@@ -30,6 +30,142 @@ if not os.environ.get("GH_TOKEN"):
 import scan
 
 
+class Round17Tests(unittest.TestCase):
+    def delivery(self, partial):
+        start = "2018-01-01T00:00:00Z"
+        end = "2026-12-01T00:00:00Z"
+        root, middle, tip = [_commit(s, start) for s in ("root", "middle", "tip")]
+        root["parents"] = []
+        middle["parents"] = [{"sha": "root"}]
+        tip["parents"] = [{"sha": "middle"}]
+        events = [dict(activity_type="push", before=b, after=a, ref="refs/heads/main", timestamp=t)
+                  for b, a, t in (("root", "middle", start), ("middle", "tip", end))]
+        def api(path, headers=False):
+            rows = [middle] if "root...middle" in path else [tip] if "middle...tip" in path else []
+            value = {"status": "ahead", "ahead_by": len(rows), "commits": rows} if "/compare/" in path else []
+            return (value, {}) if headers else value
+        nd = []
+        with patch.object(scan, "api", api):
+            if partial:
+                tip["parents"] = [{"sha": "unread-parent"}]
+            hit, cap = scan._stale_default_arrival("o/r", "main", "tip", [root], [], events, {}, set(), [], [], [], nd)
+        return hit, cap, nd
+
+    def test_rest_judges_later_delivery_at_its_own_time(self):
+        self.assertIn("tip", self.delivery(False)[0] or "")
+
+    def test_incomplete_rest_delivery_only_caps_and_names_it(self):
+        hit, cap, nd = self.delivery(True)
+        self.assertIsNone(hit)
+        self.assertTrue(cap)
+        self.assertTrue(any("tip" in line and "unread" in line for line in nd))
+
+    def test_paginated_rest_and_graph_agree(self):
+        date = "2018-01-05T00:00:00Z"
+        recent = "2026-11-30T10:00:00Z"
+        root = dict(_commit("base", date), parents=[])
+        batch = []
+        parent = root
+        for i in range(311):
+            child = dict(_commit(str(i), date), parents=[{"sha": parent["sha"]}])
+            batch.append(child)
+            parent = child
+        events = [dict(activity_type="push", ref="refs/heads/main", before="base", after="310", timestamp=date),
+                  dict(activity_type="push", ref="refs/heads/main", before="310", after="tip", timestamp=recent)]
+        for claim in (date, recent):
+            tip = dict(_commit("tip", claim), parents=[{"sha": "310"}])
+            pages = []
+            def api(path, headers=False):
+                base, _, query = path.partition("?")
+                rows = batch if base.endswith("base...310") else [tip] if base.endswith("310...tip") else []
+                hdr = {}
+                if query:
+                    page = int(scan.urllib.parse.parse_qs(query)["page"][0])
+                    pages.append(page)
+                    if page * 100 < len(rows):
+                        hdr["Link"] = f'<https://api.github.com{base}?per_page=100&page={page + 1}>; rel="next"'
+                    part = rows[(page - 1) * 100:page * 100]
+                else:
+                    part = rows[-250:]
+                value = {"status": "ahead", "total_commits": len(rows), "commits": part}
+                return (value, hdr) if headers else value
+            def judge(commits):
+                return scan._stale_default_arrival("o/r", "main", "tip", commits, [], events, {}, set(), [], [], [], [])
+            with patch.object(scan, "api", api):
+                expected = judge([root, *batch, tip])
+                self.assertEqual(judge([root]), expected)
+                self.assertEqual(pages, [1, 2, 3, 4])
+                self.assertEqual(bool(expected[0]), claim == date)
+                self.assertIsNone(expected[1])
+
+    def deep_pair(self, changed=False, decoys=11, earlier_message=None):
+        old = _commit("old", "2026-12-01T00:00:00Z", tree="original")
+        head = _commit("head", "2026-12-02T00:00:00Z", tree="latest")
+        early = scan.iso_ts("2018-01-01")
+        current = scan.iso_ts("2026-12-01")
+        graph = {"old": (current, [], current, "original"), "twin": (early, [], early, "edited")}
+        if earlier_message:
+            old["parents"] = [{"sha": "previous"}]
+            graph["old"] = (current, ["previous"], current, "original")
+            graph["previous"] = (early, [], early, "previous-tree")
+        parent = "twin"
+        for i in range(decoys):
+            sha = f"d{i}"
+            graph[sha] = (early - i - 10, [parent], early, sha)
+            parent = sha
+        for i in range(171):
+            sha = f"pad{i}"
+            graph[sha] = (current, [parent], current, "latest")
+            parent = sha
+        graph["head"] = (current, [parent], current, "latest")
+        paths = ("app.py", "lib.py")
+        tree_reads = []
+        def api(path):
+            oid = path.rsplit("/", 1)[-1].partition("?")[0]
+            if "/git/commits/" in path:
+                return {"sha": oid, "message": earlier_message if oid == "previous" else "carry project"}
+            if "/commits?" in path:
+                return [old] if "sha=old" in path else [head]
+            if "/git/trees/" in path:
+                tree_reads.append(oid)
+                return {"tree": [dict(type="blob", sha=oid + p, path=p, size=40)
+                                 for p in (paths if oid in ("original", "edited") else ["README"])]}
+            if "/git/blobs/" in path:
+                content = oid.removeprefix("original").removeprefix("edited").encode() * 4
+                if oid.startswith("edited"):
+                    content += b"\n\n"
+                    if changed and oid.endswith("lib.py"):
+                        content += b"changed"
+                return {"content": base64.b64encode(content).decode()}
+            return {"_orphan": True} if "/compare/" in path else None
+        gaps = []
+        with patch.object(scan, "api", api):
+            result = scan.pair_rewrite("o/r", "old", "head", "refs/heads/main", "2026-12-02T12:00:00Z",
+                                       graph=graph, no_data=gaps)
+        return result["norm_back"], tree_reads, gaps
+
+    def test_deep_content_ranks_twin_over_earlier_decoys(self):
+        matches, _, _ = self.deep_pair()
+        self.assertEqual([row[3] for row in matches], ["twin"])
+
+    def test_one_different_file_prevents_deep_proof(self):
+        matches, tree_reads, _ = self.deep_pair(changed=True)
+        self.assertIn("edited", tree_reads)
+        self.assertFalse(matches)
+
+    def test_deep_copy_requires_message_as_well_as_dates(self):
+        matches, _, _ = self.deep_pair(earlier_message="a different change")
+        self.assertEqual([row[3] for row in matches], ["twin"])
+        matches, reads, _ = self.deep_pair(earlier_message="carry project")
+        self.assertIn("edited", reads)
+        self.assertFalse(matches)
+
+    def test_deep_tree_budget_counts_distinct_snapshots(self):
+        _, reads, gaps = self.deep_pair(changed=True, decoys=49)
+        self.assertLessEqual(len(set(reads) - {"original"}), 32)
+        self.assertTrue(any("read 32 of 50" in line for line in gaps))
+
+
 class Round16Tests(unittest.TestCase):
     def test_multistep_cleanup_and_incomplete_tree(self):
         old = [_commit(str(i), "2025-01-01T00:00:00Z", tree=f"t{i}", msg="change") for i in range(5)]
@@ -536,7 +672,12 @@ class UnitTests(unittest.TestCase):
         c_tip = _commit(tip_sha, "2026-12-09T12:00:00Z", tree="t2", msg="fresh tip")
 
         def run_ff(introduced_commits):
+            base = dict(_commit(base_sha, "2017-01-01T00:00:00Z"), parents=[])
+            for child, parent in zip(introduced_commits, [base] + introduced_commits):
+                child["parents"] = [{"sha": parent["sha"]}]
             def fake_api(path, headers=False, token=None):
+                if path.startswith(f"/repos/{repo}/commits?sha={base_sha}"):
+                    return ([base], {}) if headers else [base]
                 if path == f"/repos/{repo}":
                     return {"created_at": "2017-01-01T00:00:00Z", "default_branch": "main", "private": True}
                 if path.startswith(f"/repos/{repo}/commits?per_page=100"):
@@ -853,6 +994,9 @@ class Phase2HardeningTests(unittest.TestCase):
         c_stale = _commit(stale_sha, "2024-05-23T12:00:00Z", tree="t1", msg="fake 2024")
         c_tip = _commit(tip_sha, "2026-12-09T12:00:00Z", tree="t2", msg="fresh tip")
 
+        c_stale["parents"] = []
+        c_tip["parents"] = [{"sha": stale_sha}]
+
         def fake_api(path, headers=False, token=None):
             if path == f"/repos/{repo}":
                 return {"created_at": "2026-12-09T09:00:00Z", "default_branch": "main", "private": False, "fork": False}
@@ -959,6 +1103,7 @@ class Phase2HardeningTests(unittest.TestCase):
         a = _commit("orig" + "0" * 36, "2024-05-01T12:00:00Z", tree="same", msg="Doc default")
         b = _commit("back" + "0" * 36, "2024-08-15T12:00:00Z", tree="same", msg="Doc default")
         b["commit"]["author"]["date"] = "2024-05-01T12:00:00Z"
+        a["parents"], b["parents"] = [], []
         hist = {a["sha"]: [a], b["sha"]: [b]}
         arrival = {"id": 1, "activity_type": "push", "ref": "refs/heads/main", "before": "0" * 40, "after": a["sha"], "timestamp": "2024-05-01T12:00:00Z"}
 
@@ -2011,6 +2156,7 @@ if __name__ == "__main__":
     args, rest = ap.parse_known_args()
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(Round17Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round16Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round15Tests))
     suite.addTests(loader.loadTestsFromTestCase(ContentSelectionTests))

@@ -1253,7 +1253,7 @@ def _preserved_copies(old, new):
     return set(aligned)
 
 
-def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earliest_seen=None, earliest_present=None, no_data=None):
+def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earliest_seen=None, earliest_present=None, no_data=None, graph=None, default_sample=()):
     """Roadmap #1: Global OLD_POOL vs NEW_POOL matching across ALL historical `before` SHAs
     (from branch_deletions and force_pushes across all refs) against current live branch commits.
     Simultaneously defeats cross-ref branch-swaps (N3), multi-step empty-commit laundering (N4),
@@ -1289,12 +1289,20 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
         seen_before.add(bsha)
         candidates.append(a)
 
+    # Pinned REST pages for the live side are shared across all dangling candidates.
+    deep_records = live_commits
+    if candidates and len(live_commits) >= PAIR_DEPTH:
+        live = _reachable(graph or {}, live_commits[0]["sha"])
+        if not live.issubset(graph or {}):
+            deep_records = live_commits + _deep_rewrite_candidates(
+                name, live_commits, default_sample, [], no_data if no_data is not None else [])
+
     def _check_dangling(a):
         bsha = a["before"]
         old_list = api(f"/repos/{name}/commits?sha={bsha}&per_page=30") or []
         if not old_list:
             return [], []
-        bounds = _ancestor_bounds(old_list + live_commits, earliest_present, earliest_seen)
+        bounds = _ancestor_bounds(old_list + deep_records, earliest_present, earliest_seen)
         local_proofs = _check_future_vs_server(old_list, bounds)
         local_notes = []
 
@@ -1393,8 +1401,7 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
             return local_proofs, local_notes
         old_cd = commit_dates(old_tip)[1]
         from_ancestor = old_tip["sha"] != bsha
-        # Filter all live commits, oldest (most backdated) first; live_commits[:20] took the NEWEST 20, which a
-        # forger fills with fresh padding (same pattern as claude_probe/n6_padding_check.py).
+        # Keep the original small-project rule on its historical sample.
         older_live = sorted(
             (c for c in live_commits
              if ts(c["commit"]["committer"]["date"]) - old_cd < -30 * DAY
@@ -1433,6 +1440,19 @@ def scan_dangling_pool(name, dangling_entries, live_commits, existing_shas, earl
                         f"rewrite, direction unknown (GitHub activity log lacks arrival order for both SHAs)"
                     )
                 break
+        if not local_proofs:
+            def direction(oid, nid):
+                arrived = earliest_seen.get(nid)
+                replaced = old_replaced_before_live and (arrived is None or ev_t < arrived)
+                return _rewrite_direction(oid, nid, earliest_seen, bsha, live_tip_sha,
+                                          old_was_replaced_before_new=replaced, same_ref_ev_ts=ev_t, existed_by=bounds)
+            match = _deep_normalized_pair(name, old_list, live_tip_sha, deep_records, graph, direction, cache,
+                                          no_data if no_data is not None else [], 30)
+            if match:
+                original, (shift, count, total, oid) = match
+                local_proofs.append(f"B3-NORM dangling tip {bsha[:10]} ({ref_short} {ev_day}): orphan rewrite "
+                                    f"matches {count}/{total} normalized files from {original[:10]} "
+                                    f"in {oid[:10]} dated {-shift/DAY:,.0f} days earlier")
         return local_proofs, local_notes
 
     with ThreadPoolExecutor(6) as pool:
@@ -1487,12 +1507,13 @@ def _substantive_snapshot(name, old, cache, no_data):
     return None
 
 
-def _rewrite_reference(name, old, new, preserved, live_shas, cache, no_data):
+def _rewrite_reference(name, old, new, preserved, live_shas, cache, no_data, candidate_floor=None):
     tip = old[0]
     if not tip.get("parents"):
         return tip
     latest = max(commit_dates(c)[1] for c in old)
-    if not any(commit_dates(c)[1] < latest - 30 * DAY for c in new if c["sha"] not in preserved):
+    if (candidate_floor is None or candidate_floor >= latest - 30 * DAY) and not any(
+            commit_dates(c)[1] < latest - 30 * DAY for c in new if c["sha"] not in preserved):
         return tip
     snapshot = _substantive_snapshot(name, old, cache, no_data)
     if snapshot and snapshot["sha"] not in live_shas:
@@ -1528,13 +1549,162 @@ def _relocated_project(old_files, new_files):
     return False
 
 
-def _deep_exact_candidates(name, new, sample, old, no_data):
-    """Admit an exact twin beyond page one only if it belongs to this event's after tip."""
+MAX_REWRITE_TREES = 32
+MAX_NORMALIZED_TREES = 6
+
+
+def _content_sample_key(value):
+    return hashlib.blake2b(value.encode(), key=CONTENT_SAMPLE_KEY, digest_size=16).digest()
+
+
+def _independent_history(graph, live, old):
+    """Apart from retained SHAs, exclude every commit descended from retained history."""
+    introduced = live - old
+    if not any(not graph[s][1] for s in introduced):
+        return set()
+    if live.isdisjoint(old):
+        return introduced
+    children = {}
+    for s in introduced:
+        for parent in graph[s][1]:
+            children.setdefault(parent, []).append(s)
+    shared = list(children.keys() & old)
+    while shared:
+        for child in children.pop(shared.pop(), ()):
+            if child in introduced:
+                introduced.remove(child)
+                shared.append(child)
+    return introduced
+
+
+def _rank_rewrite_trees(name, before, files, groups, cache, no_data):
+    original = {e["path"]: e for e in files}
+    sample = sorted(groups, key=_content_sample_key)[:MAX_REWRITE_TREES]
+    ranked = []
+    for tree in sample:
+        listing = _complete_files(name, tree, cache)
+        if not listing or {e["path"] for e in listing} != original.keys() or len(_substantive_blobs(listing)) < 2:
+            continue
+        identical = sum(original[e["path"]]["sha"] == e["sha"] for e in listing)
+        delta = sum(abs((original[e["path"]].get("size") or 0) - (e.get("size") or 0)) for e in listing)
+        ranked.append((-identical, delta, _content_sample_key(tree), tree))
+    read = sum(cache.get(tree) is not None for tree in sample)
+    if read < len(groups):
+        no_data.append(f"rewrite {before[:10]}: read {read} of {len(groups)} candidate tree listings")
+    return [row[-1] for row in sorted(ranked)]
+
+
+def _deep_normalized_pair(name, old, after, records, graph, direction, cache, no_data, old_page_size):
+    """Search distinct, date-qualified trees. Only a full orphan content match can promote."""
+    graph = graph or {}
+    before = old[0]["sha"]
+    live = _reachable(graph, after)
+    old_history = _reachable(graph, before)
+    closed = live.issubset(graph) and old_history.issubset(graph)
+    if before in live:
+        return None
+    independent = _independent_history(graph, live, old_history) if closed else live - old_history
+    if closed and not independent:
+        return None
+    entries = {s: (graph[s][0], graph[s][2], graph[s][3]) for s in independent
+               if s in graph and len(graph[s]) >= 4 and graph[s][3]}
+    for c in records:
+        sha = c["sha"]
+        if sha not in old_history and (not closed or sha in independent):
+            ad, cd, _ = commit_dates(c)
+            entries[sha] = cd, ad, c["commit"]["tree"]["sha"]
+    latest = max(commit_dates(c)[1] for c in old)
+    qualified = {s: row for s, row in entries.items() if row[0] < latest - 30 * DAY}
+    if not qualified:
+        return None
+    if len(old) >= old_page_size and not old_history.issubset(graph):
+        # An unread old commit could be a date-preserving original.
+        no_data.append(f"rewrite {before[:10]}: incomplete original history for deep content pairing")
+        return None
+    reference = _rewrite_reference(name, old, records, set(), live | entries.keys(), cache, no_data,
+                                   candidate_floor=min(cd for cd, _, _ in qualified.values()))
+    if reference is None or reference["sha"] in live or reference["sha"] in entries:
+        return None
+    cd_old = commit_dates(reference)[1]
+    old_tree = reference["commit"]["tree"]["sha"]
+    groups = {}
+    for sha, (cd, ad, tree) in qualified.items():
+        if cd >= cd_old - 30 * DAY or direction(reference["sha"], sha) != "forward":
+            continue
+        groups.setdefault(tree, []).append(sha)
+    if not groups:
+        return None
+    files = _complete_files(name, old_tree, cache)
+    if not files or len(_substantive_blobs(files)) < 2:
+        return None
+    if len(files) > NORM_BLOB_MAX_FILES:
+        no_data.append(f"rewrite {before[:10]}: read 0 of {len(files)} files for deep normalization; "
+                       f"complete comparison exceeds the {NORM_BLOB_MAX_FILES}-file limit")
+        return None
+    ranked = _rank_rewrite_trees(name, before, files, groups, cache, no_data)
+    # Only consult messages for a content-confirmed state with a potential preserved original.
+    originals = {s: (graph[s][0], graph[s][2]) for s in old_history if s in graph and len(graph[s]) >= 3}
+    for c in old:
+        ad, cd, _ = commit_dates(c)
+        originals[c["sha"]] = cd, ad
+    by_time = {}
+    for s, (cd, ad) in originals.items():
+        by_time.setdefault((int(cd), int(ad)), []).append(s)
+    messages = {c["sha"]: c["commit"]["message"] for c in [*old, *records]}
+    reads = 0
+
+    def message(oid):
+        nonlocal reads
+        if oid not in messages and reads < MAX_TWIN_MESSAGE_READS:
+            reads += 1
+            row = api(f"/repos/{name}/git/commits/{oid}")
+            messages[oid] = row.get("message") if isinstance(row, dict) and row.get("sha") == oid else None
+        msg = messages.get(oid)
+        return _message_without_trailers(msg) if isinstance(msg, str) else None
+
+    def nearby_buckets(sha):
+        cd, ad, _ = entries[sha]
+        return ((int(cd) + i, int(ad) + j) for i in (-1, 0, 1) for j in (-1, 0, 1))
+
+    def distinct_from_originals(sha):
+        cd, ad, _ = entries[sha]
+        for bucket in nearby_buckets(sha):
+            for oid in by_time.get(bucket, ()):
+                old_cd, old_ad = originals[oid]
+                if abs(cd - old_cd) > 1 or abs(ad - old_ad) > 1:
+                    continue
+                left, right = message(oid), message(sha)
+                if left is None or right is None:
+                    no_data.append(f"rewrite {before[:10]}: original or candidate message unread for {sha[:10]}")
+                    return False
+                if left == right:
+                    return False
+        return True
+
+    for tree in ranked[:MAX_NORMALIZED_TREES]:
+        matched, compared, total = _normalized_blob_overlap(name, old_tree, tree, complete=True, tree_cache=cache)
+        if matched != total or compared != total or matched < 2:
+            continue
+        if not live.issubset(graph):
+            # A pinned REST page proves membership, but it cannot prove the reference was removed.
+            if compare_ancestry(name, reference["sha"], after) not in ("orphan", "behind", "diverged"):
+                continue
+        family = groups[tree]
+        # Start with candidates having no possible date-preserving original; break ties by keyed hash.
+        ordered = sorted(family, key=lambda s: (any(k in by_time for k in nearby_buckets(s)), _content_sample_key(s)))
+        for sha in ordered[:MAX_TWIN_MESSAGE_READS]:
+            if distinct_from_originals(sha) and compare_ancestry(name, sha, before) == "orphan":
+                return reference["sha"], (entries[sha][0] - cd_old, matched, total, sha)
+        if len(family) > MAX_TWIN_MESSAGE_READS:
+            no_data.append(f"rewrite {before[:10]}: read {MAX_TWIN_MESSAGE_READS} of {len(family)} candidate states for tree {tree[:10]}")
+    if len(ranked) > MAX_NORMALIZED_TREES:
+        no_data.append(f"rewrite {before[:10]}: read {MAX_NORMALIZED_TREES} of {len(ranked)} shortlisted trees for normalization")
+    return None
+
+
+def _deep_rewrite_candidates(name, new, sample, old, no_data):
+    """Return additional pinned records for both exact and normalized comparisons."""
     if len(new) < PAIR_DEPTH:
-        return []
-    key = lambda c: (c["commit"]["tree"]["sha"], c["commit"]["message"])
-    old_keys = {key(c) for c in old if c["commit"]["tree"]["sha"] != EMPTY_TREE_SHA}
-    if not old_keys:
         return []
     old_members = {c["sha"] for c in old} | {p["sha"] for c in old for p in c.get("parents", [])}
     by_sha = {c["sha"]: c for c in sample}
@@ -1543,8 +1713,8 @@ def _deep_exact_candidates(name, new, sample, old, no_data):
     reachable = _reachable(parents, new[0]["sha"], stop=old_members)
     new_shas = {c["sha"] for c in new}
     extra = {c["sha"]: c for c in sample
-             if c["sha"] not in new_shas and c["sha"] in reachable and key(c) in old_keys}
-    if reachable - by_sha.keys():
+             if c["sha"] not in new_shas and c["sha"] in reachable}
+    if reachable - by_sha.keys() or any("parents" not in c for c in new):
         # History outside the connected sample. Read the next and last pages pinned to
         # THIS event tip. Never borrow a same-looking commit from another branch.
         path = f"/repos/{name}/commits?sha={new[0]['sha']}&per_page={PAIR_DEPTH}&page="
@@ -1553,13 +1723,18 @@ def _deep_exact_candidates(name, new, sample, old, no_data):
         last = re.search(r'[?&]page=(\d+)>; rel="last"', (headers or {}).get("Link", ""))
         if last and int(last[1]) > 2:
             end = int(last[1])
-            for i in range(3, min(end - 1, MAX_PAIR_REST_PAGES - 1) + 1):
-                pages.extend(api(path + str(i)) or [])
-            pages.extend(api(path + str(end)) or [])
+            indices = range(3, end + 1)
             if end > MAX_PAIR_REST_PAGES:
-                no_data.append(f"rewrite {new[0]['sha'][:10]}: git ancestry unavailable; REST checked at most {MAX_PAIR_REST_PAGES} of {end} pages")
+                indices = sorted(indices, key=lambda i: _content_sample_key(f"{new[0]['sha']}:{i}"))[:MAX_PAIR_REST_PAGES - 2]
+            read = 1 + int(bool(page))
+            for i in indices:
+                rows = api(path + str(i)) or []
+                pages.extend(rows)
+                read += bool(rows)
+            if read < end:
+                no_data.append(f"rewrite {new[0]['sha'][:10]}: git ancestry unavailable; REST read {read} of {end} pinned pages")
         for c in pages:
-            if c["sha"] not in old_members and c["sha"] not in new_shas and key(c) in old_keys:
+            if c["sha"] not in old_members and c["sha"] not in new_shas:
                 extra[c["sha"]] = c
     return list(extra.values())
 
@@ -1595,10 +1770,7 @@ def _graph_twin_shifts(name, before, after, graph, records, no_data):
             result[msg] = None if msg in result else oid
         return result
 
-    def rank(tree):
-        return hashlib.blake2b(tree.encode(), key=CONTENT_SAMPLE_KEY, digest_size=16).digest()
-
-    for tree in sorted(removed.keys() & added.keys(), key=rank):
+    for tree in sorted(removed.keys() & added.keys(), key=_content_sample_key):
         left, right = removed[tree], added[tree]
         latest_c = max(graph[s][0] for s in left)
         latest_a = max(graph[s][2] for s in left)
@@ -1651,10 +1823,12 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
 
     key = lambda c: (c["commit"]["tree"]["sha"], c["commit"]["message"])
     graph_pairs = _graph_twin_shifts(name, before_sha, after_sha, graph, old + new + list(default_sample), no_data)
-    deep = _deep_exact_candidates(name, new, default_sample, old, no_data) if graph_pairs is None else []
+    extra = _deep_rewrite_candidates(name, new, default_sample, old, no_data) if graph_pairs is None else []
+    old_keys = {key(c) for c in old}
+    deep = [c for c in extra if key(c) in old_keys]
     deep_shas = {c["sha"] for c in deep}
     exact_new = new + deep
-    bounds = _ancestor_bounds(old + exact_new, earliest_present, earliest_seen)
+    bounds = _ancestor_bounds(old + new + extra, earliest_present, earliest_seen)
     c17_proofs = _check_future_vs_server(old + new, bounds)
     new_shas = {n["sha"] for n in exact_new}
     olds = {key(c): c for c in old if c["sha"] not in new_shas and c["commit"]["tree"]["sha"] != EMPTY_TREE_SHA}
@@ -1732,9 +1906,8 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
         def blob_direction(n):
             return _rewrite_direction(old_tip["sha"], n["sha"], earliest_seen, before_sha, after_sha,
                                       is_direct_transition=True, same_ref_ev_ts=ev_t, existed_by=bounds)
-        # Filter the WHOLE new history first, then take the oldest (most backdated): taking new[:15] let a
-        # forger push the perturbed commit out of view with 15 fresh commits on top
-        # (claude_probe/n6_padding_check.py). Fresh padding is dated after the old tip, so it never qualifies.
+        # Preserve the shallow rules (including small projects) on their original population.
+        # The separate full-history search below requires complete, substantive content identity.
         cache = {}
         reference = _rewrite_reference(name, old, new, preserved, new_shas, cache, no_data)
         older_cands = []
@@ -1804,6 +1977,16 @@ def pair_rewrite(name, before_sha, after_sha, ref, event_time, kind="force_push"
                         else:
                             norm_back.append((shift, m_cnt, c_cnt, nc["sha"]))
                         break
+
+        if not norm_back and not any(row[4] and row[0] < -30 * DAY for row in blob_back):
+            def direction(oid, nid):
+                return _rewrite_direction(oid, nid, earliest_seen, before_sha, after_sha,
+                                          is_direct_transition=True, same_ref_ev_ts=ev_t, existed_by=bounds)
+            match = _deep_normalized_pair(name, old, after_sha, new + extra, graph, direction, cache, no_data, PAIR_DEPTH)
+            if match:
+                content_before, row = match
+                blob_back.clear()  # A weaker overlap note must not mask a confirmed full match.
+                norm_back.append(row)
 
     ev_t = ts(event_time)
     new_tip_ad, new_tip_cd, new_tip_min = commit_dates(new[0])
@@ -1885,16 +2068,13 @@ def _select_content(candidates, limit):
     if len(eligible) <= limit:
         return eligible
 
-    def rank(oid):
-        return hashlib.blake2b(oid.encode(), key=CONTENT_SAMPLE_KEY, digest_size=16).digest()
-
     groups = {}
     for family, entry in candidates:
         # Treat unknown sizes as ordinary files; metadata is optional in local trees.
         size = entry.get("size")
         band = 1 if size is None else int(size >= 256) + int(size >= 4096)
         groups.setdefault((family, band), set()).add(entry["sha"])
-    queues = [iter(heapq.nsmallest(limit, groups[key], key=rank)) for key in sorted(groups)]
+    queues = [iter(heapq.nsmallest(limit, groups[key], key=_content_sample_key)) for key in sorted(groups)]
     chosen = set()
     while queues and len(chosen) < limit:
         active = []
@@ -2324,6 +2504,72 @@ def _fetch_arrival_graph(name, tips, no_data):
     return _arrival_graph(name, tips)
 
 
+MAX_DELIVERY_REST_PAGES = 16  # shared across all pinned states in one fallback
+
+
+def _restore_delivery_graph(name, graph, events, head, messages, no_data):
+    """Fill missing immutable parent links. Only a closed ancestry can go to the graph judge."""
+    closed = set()
+    reads = 0
+    zero = "0" * 40
+
+    def covered(oid):
+        if not oid or oid == zero or oid in closed:
+            return True
+        added = _reachable(graph, oid, closed)
+        if not added.issubset(graph):
+            return False
+        closed.update(added)
+        return True
+
+    def restore(tip, base=None):
+        nonlocal reads
+        if covered(tip):
+            return
+        prefix = f"/repos/{name}"
+        compare = base and base != zero and covered(base)
+        path = (f"{prefix}/compare/{base}...{tip}" if compare else
+                f"{prefix}/commits?sha={tip}&per_page=100")
+        while path and reads < MAX_DELIVERY_REST_PAGES:
+            reads += 1
+            result = api(path, headers=True)
+            body, hdr = result if isinstance(result, tuple) else (result, {})
+            rows = body.get("commits") if isinstance(body, dict) and compare else body
+            if not isinstance(rows, list) or not rows:
+                if compare:
+                    # Unrelated tips have no compare range. Read the new tip's pinned ancestry.
+                    compare = False
+                    path = f"{prefix}/commits?sha={tip}&per_page=100"
+                    continue
+                break
+            if compare and "?" not in path and body.get("total_commits", body.get("ahead_by", 0)) > len(rows):
+                # A clipped unpaged comparison is not a page of the paginated comparison.
+                path += "?per_page=100&page=1"
+                continue
+            graph.update(_rest_commit_graph(rows))
+            messages.update((r["sha"], r["commit"]["message"]) for r in rows
+                            if "message" in r.get("commit", {}))
+            if covered(tip):
+                return
+            path = _next_link_path(hdr)
+
+    for event in events:
+        base = event.get("before")
+        if base and base != zero:
+            restore(base)
+        restore(event["after"], base)
+    restore(head, events[-1]["after"])
+    unread = [f"{e.get('activity_type')} {e['timestamp']} {e.get('before', '?')}..{e['after']}"
+              for e in events if not covered(e.get("before")) or not covered(e["after"])]
+    if not covered(head):
+        unread.append(f"head {head}")
+    if unread:
+        cap = "corroboration withheld: B7 unread default-branch deliveries: " + ", ".join(unread)
+        no_data.append(cap)
+        return cap
+    return None
+
+
 def _stale_default_arrival(name, branch, head, commits, creations, pushes, observed, inherited,
                            prs, releases, notes, no_data, deliveries_truncated=False,
                            trunc_boundary=None, created=None, deletions=None, fetch_graph=None):
@@ -2487,20 +2733,23 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         fetch_graph = lambda tips: _fetch_arrival_graph(name, tips, no_data)
 
     def_tips = {s for e in events for s in (e.get("before"), e["after"]) if s and s != zero} | {head}
-    needed = set()
-    for tip in def_tips:
-        needed.update(_reachable(graph, tip, needed))
-    if not needed.issubset(graph) and api is _default_api:
+    def closed(tips):
+        needed = set()
+        for tip in tips:
+            needed.update(_reachable(graph, tip, needed))
+        return needed.issubset(graph)
+
+    fallback = not closed(def_tips)
+    if fallback and api is _default_api:
         fetched = fetch_graph(def_tips)
         if fetched:
-            graph = dict(fetched)
-            needed = set(graph) | def_tips
-    # Round 11 #1: if an unservable historical tip (e.g. a GC'd force-push `before`) was skipped
-    # via `not our ref`, keep the graph usable for every event whose tip IS present rather than
-    # dropping the whole default-branch graph to the weak REST fallback. Require `head` and all
-    # reachable ancestors of fetched nodes to be present.
-    graph_closed = head in graph and all(p in graph for entry in graph.values() for p in entry[1])
-    complete = needed.issubset(graph) or (bool(graph) and graph_closed and any(e["after"] in graph for e in events))
+            graph.update(fetched)
+            fallback = not closed(def_tips)
+    if fallback:
+        no_data.append("B7 default-branch graph incomplete: checking pinned REST delivery ranges")
+        cap = _restore_delivery_graph(name, graph, events, head, msg_by_sha, no_data)
+        if cap:
+            return None, cap
     # Round 11 #1: fetch old-ref tips separately and best-effort so one unservable/GC'd
     # old-ref object never breaks the required default-branch graph.
     extra_old_tips = prior_ref_tips - set(graph)
@@ -2515,14 +2764,18 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                 f"B7 prior-ref git fetch unavailable for {len(extra_old_tips)} tip(s); "
                 f"old-ref coverage limited to already-fetched history"
             )
+    if fallback and not closed(prior_ref_tips):
+        creations_unjudged = ", ".join(f"{e['timestamp']} {e['after']}" for e in def_creations)
+        cap = f"corroboration withheld: B7 unread prior-ref ancestry for default-branch creation(s) {creations_unjudged}"
+        no_data.append(cap)
+        return None, cap
     if inherited:
         # A verified upstream descendant also establishes inheritance beyond the REST sample.
         upstream = set()
         for sha in inherited:
             upstream.update(_reachable(graph, sha, upstream))
         inherited = upstream
-    if complete:
-        observed = _propagate_bounds({sha: entry[1] for sha, entry in graph.items()}, observed, {})
+    observed = _propagate_bounds({sha: entry[1] for sha, entry in graph.items()}, observed, {})
 
     def _adate(entry):
         return entry[2] if len(entry) > 2 else entry[0]
@@ -2637,15 +2890,12 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         `when` that are ancestors of `tip`. Only commits under these anchors were re-delivered; anything
         else in the creation still has no earlier record (claude_probe/side_branch_and_rename_check.py)."""
         nonlocal expanded
-        def ancestor(sha):
-            return sha in ancestors or (not complete and compare_ancestry(name, sha, tip) in ("ahead", "identical"))
-
         def qualifies():
             found = {}
             for pr in pr_candidates:
                 sha = pr.get("merge_commit_sha")
                 if sha and sha not in found and pr.get("merged_at") and ts(pr["merged_at"]) < when - DAY:
-                    if ancestor(sha):
+                    if sha in ancestors:
                         found[sha] = f"PR #{pr.get('number', '?')} merged {pr['merged_at'][:10]}"
             for release in release_candidates:
                 tag = release.get("tag_name")
@@ -2661,7 +2911,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                     target = api(f"/repos/{name}/commits/{ref}")
                     tags[tag] = target.get("sha") if isinstance(target, dict) else None
                 sha = tags[tag]
-                if sha and sha not in found and ancestor(sha):
+                if sha and sha not in found and sha in ancestors:
                     found[sha] = f"release {tag} published {release['published_at'][:10]}"
             if found:
                 first = next(iter(found.items()))
@@ -2955,165 +3205,86 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             )
         return None
 
-    if complete:
-        prior, previous, last_time = set(), None, None
-        for event in events:
-            tip, base, when = event["after"], event.get("before"), ts(event["timestamp"])
-            ev_kind = event.get("activity_type")
-            creation = ev_kind == "branch_creation"
-            if tip not in graph:
-                # Tip was refused/GC'd by the remote (`not our ref`); already recorded in `no_data`.
-                # If a subsequent event has a `before` we can inspect, we cannot safely assume
-                # commits between `previous` and that `before` arrived at `last_time`.
-                if trunc_boundary is None or when < trunc_boundary:
-                    trunc_boundary = when
-                continue
-            if not creation and base and base != zero and base != previous and base in graph:
-                before = _reachable(graph, base)
-                if previous in before:
-                    hit = inspect(base, last_time, "push interval", prior)
-                    if hit:
-                        return hit, best_cap()
-                # Mid-stream truncation (Claude round 5): if any delivery stream was truncated
-                # at or before `when`, commits that arrived in the unread gap between `previous`
-                # and `base` could have arrived as late as `when`. Cap CORROBORATED if any such
-                # commit would be >30d stale against `when`.
-                if previous is not None and trunc_boundary is not None and when >= trunc_boundary:
-                    added_gap = _reachable(graph, base, prior)
-                    maybe_stale = [
-                        s for s in added_gap
-                        if stale(s, min(graph[s][0], _adate(graph[s])), when)
-                    ]
-                    if maybe_stale:
-                        oldest_g = min(maybe_stale, key=lambda s: (min(graph[s][0], _adate(graph[s])), s))
-                        g_date = min(graph[oldest_g][0], _adate(graph[oldest_g]))
-                        no_data.append(
-                            f"default-branch delivery log truncated at {day(trunc_boundary)}: "
-                            f"{len(maybe_stale)} commit(s) (oldest {oldest_g[:10]} claiming {day(g_date)}) "
-                            f"arrived in an unread gap before {day(when)}"
-                        )
-                        record_cap(
-                            g_date, oldest_g,
-                            f"corroboration withheld: {branch} delivery log truncated at {day(trunc_boundary)} and "
-                            f"{len(maybe_stale)} commit(s) (oldest {oldest_g[:10]} claiming {day(g_date)}) "
-                            f"arrived in an unread gap before {day(when)}",
-                        )
-                prior = before
-            # Re-creations need their own evidence, even when the old default ref has disappeared.
-            if creation:
-                prior = set()
-            # For a force_push (E3b part B), commits already reachable from `before` (or `prior`)
-            # were already on the default branch (e.g. a genuine reset to an ancestor stays clean),
-            # while newly introduced commits not reachable from `before` are checked at `when`.
-            if ev_kind == "force_push" and base and base != zero and base in graph:
-                prior = prior | _reachable(graph, base)
-            hit = inspect(tip, when, ev_kind, prior, base=base if (base and base in graph) else None)
-            if hit:
-                return hit, best_cap()
-            prior.update(_reachable(graph, tip, prior))
-            previous, last_time = tip, when
-        # Anything reachable now but absent at the last logged state arrived after that state.
-        # Use the interval's lower bound. Never assign today's time to a historical delivery.
-        if head != previous and previous in _reachable(graph, head):
-            hit = inspect(head, last_time, "push interval", prior)
-            if hit:
-                return hit, best_cap()
-            if trunc_boundary is not None:
-                added_unread = [
-                    s for s in _reachable(graph, head, prior)
-                    if s not in inherited and (
-                        s not in observed
-                        or observed[s] - min(graph[s][0], _adate(graph[s])) > STALE_ARRIVAL_DAYS * DAY
-                    )
-                ]
-                if added_unread:
-                    oldest_un = min(added_unread, key=lambda s: (min(graph[s][0], _adate(graph[s])), s))
-                    un_date = min(graph[oldest_un][0], _adate(graph[oldest_un]))
-                    no_data.append(
-                        f"default-branch delivery log truncated after {day(last_time)}: "
-                        f"{len(added_unread)} later commit(s) (oldest {oldest_un[:10]} claiming {day(un_date)}) "
-                        f"fell in the unread window"
-                    )
-                    record_cap(
-                        un_date, oldest_un,
-                        f"corroboration withheld: {branch} delivery log truncated after {day(last_time)} and "
-                        f"{len(added_unread)} later commit(s) (oldest {oldest_un[:10]} claiming {day(un_date)}) "
-                        f"arrived in the unread window",
-                    )
-            return None, best_cap()
-        return None, best_cap()
-
-    # Git unavailable, or a historical tip was collected. Preserve positive evidence from
-    # REST without treating either end of a truncated response as complete coverage.
-    no_data.append("B7 default-branch graph incomplete: only sampled REST deliveries could be checked")
-    if trunc_boundary is not None and head != events[-1]["after"]:
-        last_ev_t = ts(events[-1]["timestamp"])
-        no_data.append(f"default-branch delivery log truncated after {day(last_ev_t)}: later deliveries unread")
-        record_cap(
-            last_ev_t, head,
-            f"corroboration withheld: {branch} delivery log truncated after {day(last_ev_t)} and later deliveries are unread",
-        )
-    first = events[0]
-    checks = [(first, first["after"])]
-    base = first.get("before") if first["activity_type"] != "branch_creation" else first["after"]
-    if base and base != zero and head not in (base, first["after"]):
-        checks.append((dict(first, before=base, activity_type="push interval"), head))
-    for event, tip in checks:
-        when = ts(event["timestamp"])
-        if event["activity_type"] == "branch_creation":
-            response = api(f"/repos/{name}/commits?sha={tip}&per_page=100", headers=True)
-            rows, hdr = response if isinstance(response, tuple) else (response, {})
-            rows = rows or []
-            if _next_link_path(hdr):
-                continue
-            anchors = historical_anchor(tip, when, {c["sha"] for c in rows})
-            if anchors:
-                # The page is complete (no next link), so ancestry within it is exact.
-                local = {c["sha"]: (0, [p["sha"] for p in c.get("parents", [])], 0) for c in rows}
-                covered = covered_by(anchors, local)
-                rows = [c for c in rows if c["sha"] not in covered]
-                if not rows:
-                    continue
-        else:
-            base = event.get("before")
-            cmp = api(f"/repos/{name}/compare/{base}...{tip}") if base and base != zero else None
-            rows = []
-            if isinstance(cmp, dict) and cmp.get("status") == "ahead":
-                rows = cmp.get("commits", [])
-                # Unpaginated comparisons include the newest commit even when the range
-                # exceeds 250. A partial page cannot establish a clean or anomalous range.
-                if cmp.get("total_commits", cmp.get("ahead_by", len(rows))) != len(rows):
-                    continue
-            if rows and all("parents" in c for c in rows):
-                added = {c["sha"] for c in rows}
-                for c in rows:
-                    graph[c["sha"]] = (
-                        ts(c["commit"]["committer"]["date"]),
-                        [p["sha"] for p in c["parents"]],
-                        ts(c["commit"]["author"]["date"]),
-                    )
-                boundary = {p for sha in added for p in graph[sha][1] if p not in added}
-                hit = inspect(tip, when, event["activity_type"], boundary)
+    prior, previous, last_time = set(), None, None
+    for event in events:
+        tip, base, when = event["after"], event.get("before"), ts(event["timestamp"])
+        ev_kind = event.get("activity_type")
+        creation = ev_kind == "branch_creation"
+        if not creation and base and base != zero and base != previous and base in graph:
+            before = _reachable(graph, base)
+            if previous in before:
+                hit = inspect(base, last_time, "push interval", prior)
                 if hit:
                     return hit, best_cap()
-                continue
-        if not rows and event["activity_type"] != "push interval":
-            c = api(f"/repos/{name}/git/commits/{tip}")
-            if c:
-                rows = [{"sha": tip, "commit": c}]
-        for c in rows:
-            date = ts(c["commit"]["committer"]["date"])
-            if stale(c["sha"], date, when):
-                return report(c["sha"], date, when, event["activity_type"], tip), best_cap()
-            ad = ts(c["commit"]["author"]["date"])
-            if stale(c["sha"], ad, when):
-                record_cap(
-                    ad, c["sha"],
-                    "corroboration withheld: "
-                    + report(c["sha"], ad, when, event["activity_type"], tip, field="author", tag="author-lag")
-                    + "; rebases and cherry-picks look the same",
+            # Mid-stream truncation (Claude round 5): if any delivery stream was truncated
+            # at or before `when`, commits that arrived in the unread gap between `previous`
+            # and `base` could have arrived as late as `when`. Cap CORROBORATED if any such
+            # commit would be >30d stale against `when`.
+            if previous is not None and trunc_boundary is not None and when >= trunc_boundary:
+                added_gap = _reachable(graph, base, prior)
+                maybe_stale = [
+                    s for s in added_gap
+                    if stale(s, min(graph[s][0], _adate(graph[s])), when)
+                ]
+                if maybe_stale:
+                    oldest_g = min(maybe_stale, key=lambda s: (min(graph[s][0], _adate(graph[s])), s))
+                    g_date = min(graph[oldest_g][0], _adate(graph[oldest_g]))
+                    no_data.append(
+                        f"default-branch delivery log truncated at {day(trunc_boundary)}: "
+                        f"{len(maybe_stale)} commit(s) (oldest {oldest_g[:10]} claiming {day(g_date)}) "
+                        f"arrived in an unread gap before {day(when)}"
+                    )
+                    record_cap(
+                        g_date, oldest_g,
+                        f"corroboration withheld: {branch} delivery log truncated at {day(trunc_boundary)} and "
+                        f"{len(maybe_stale)} commit(s) (oldest {oldest_g[:10]} claiming {day(g_date)}) "
+                        f"arrived in an unread gap before {day(when)}",
+                    )
+            prior = before
+        # Re-creations need their own evidence, even when the old default ref has disappeared.
+        if creation:
+            prior = set()
+        # For a force_push (E3b part B), commits already reachable from `before` (or `prior`)
+        # were already on the default branch (e.g. a genuine reset to an ancestor stays clean),
+        # while newly introduced commits not reachable from `before` are checked at `when`.
+        if ev_kind == "force_push" and base and base != zero and base in graph:
+            prior = prior | _reachable(graph, base)
+        hit = inspect(tip, when, ev_kind, prior, base=base if (base and base in graph) else None)
+        if hit:
+            return hit, best_cap()
+        prior.update(_reachable(graph, tip, prior))
+        previous, last_time = tip, when
+    # Anything reachable now but absent at the last logged state arrived after that state.
+    # Use the interval's lower bound. Never assign today's time to a historical delivery.
+    if head != previous and previous in _reachable(graph, head):
+        hit = inspect(head, last_time, "push interval", prior)
+        if hit:
+            return hit, best_cap()
+        if trunc_boundary is not None:
+            added_unread = [
+                s for s in _reachable(graph, head, prior)
+                if s not in inherited and (
+                    s not in observed
+                    or observed[s] - min(graph[s][0], _adate(graph[s])) > STALE_ARRIVAL_DAYS * DAY
                 )
+            ]
+            if added_unread:
+                oldest_un = min(added_unread, key=lambda s: (min(graph[s][0], _adate(graph[s])), s))
+                un_date = min(graph[oldest_un][0], _adate(graph[oldest_un]))
+                no_data.append(
+                    f"default-branch delivery log truncated after {day(last_time)}: "
+                    f"{len(added_unread)} later commit(s) (oldest {oldest_un[:10]} claiming {day(un_date)}) "
+                    f"fell in the unread window"
+                )
+                record_cap(
+                    un_date, oldest_un,
+                    f"corroboration withheld: {branch} delivery log truncated after {day(last_time)} and "
+                    f"{len(added_unread)} later commit(s) (oldest {oldest_un[:10]} claiming {day(un_date)}) "
+                    f"arrived in the unread window",
+                )
+        return None, best_cap()
     return None, best_cap()
+
 
 
 def _content_targets(head, oldest, sample):
@@ -3309,7 +3480,7 @@ def scan(name, check_external=True, use_clone=False):
         if missing:
             fetch_graph(missing)
     rewrite_bounds = earliest_present
-    if rewrite_jobs and rewrite_graph:
+    if rewrite_graph and (rewrite_jobs or dels or act_meta.get("raw_def_befores")):
         rewrite_bounds = _propagate_bounds({s: entry[1] for s, entry in rewrite_graph.items()}, earliest_present, earliest_seen)
     with ThreadPoolExecutor(6) as pool:
         res = [
@@ -3394,7 +3565,7 @@ def scan(name, check_external=True, use_clone=False):
     if not out["contradictions"] and dangling_pool:
         b3_proofs, b3_notes = scan_dangling_pool(
             name, dangling_pool, newest, existing_shas=reachable_sample,
-            earliest_seen=earliest_seen, earliest_present=rewrite_bounds, no_data=out["no_data"],
+            earliest_seen=earliest_seen, earliest_present=rewrite_bounds, no_data=out["no_data"], graph=rewrite_graph, default_sample=sample,
         )
         out["contradictions"].extend(b3_proofs)
         out["notes"].extend(b3_notes)

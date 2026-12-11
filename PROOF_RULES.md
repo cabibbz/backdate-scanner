@@ -103,10 +103,12 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
 5. Codex round 3 #12: C16 should compare the committer date against the matching signer's key.
 6. Object rules (C1, C7, C17, C18 rule 1) should report "commit object created after its claimed date"
    rather than implying the work was backdated.
-7. **Preserved-copy exemption on the blob/normalized paths (unverified lead):** a perturbed twin that borrows
-   an earlier commit's message and both dates could still be exempted there. The exact-twin variant was real
-   and is fixed (`claude_probe/borrowed_dates_check.py`, `75e1c3988c8c`). Fix idea: require the preserved copy
-   to be content-closer to its aligned old commit than to the old tip.
+7. **Preserved-copy exemption on the blob/normalized paths (confirmed 2026-12-11):** a perturbed twin that borrows an
+   earlier commit's message and both dates is aligned to that commit as a "preserved copy" and skipped by B1-BLOB, B1-NORM
+   and the round-17 deep search (`open_probe/item7_borrowed_dates_perturbed_check.py`: the same forger one day off is
+   `CONTRADICTED`; with borrowed dates it is `UNSUPPORTED`). The exact-twin variant was real and is fixed
+   (`claude_probe/borrowed_dates_check.py`, `75e1c3988c8c`). Fix: exempt a copy only when its content matches the commit
+   it is aligned to, not merely its metadata (pattern 6).
 
 8. ~~N17 arrival-check padding~~ **fixed in round 8** (`b22bbb232191`; was: five fresh pushes
    on a dormant repo keep a backdated import out of B7's five-arrival window: `UNSUPPORTED` becomes
@@ -120,10 +122,12 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
    with more than 500 logged events (Compze), and records GitHub no longer serves.
 12. ~~Mutable release tags as anchors (N18)~~ **fixed** (`564ede070a61`): only immutable releases anchor a
    re-delivery. Cost: renames anchored only by mutable releases fall back to PR anchors or `UNSUPPORTED`.
-11. **B7 falls back to REST when the git fetch fails** (120 s timeout). Partly fixed (`09e8232d6b8c`): a refused
-   object (`not our ref`) is dropped and the fetch retried, and old-ref tips are fetched separately, so one unservable
-   object no longer costs the graph. **Still open:** a forger can still force the fallback by making the fetch time out
-   (a very large history); the fallback should then cap the verdict.
+11. ~~B7 falls back to REST when the git fetch fails~~ **fixed in Codex round 17** (`7aeb0d8ff19e`; was: a fetch timeout,
+   which a large enough history forces, left B7 checking only the first delivery, so a later backdated delivery kept
+   `CORROBORATED`). The fallback now reads every logged delivery's own range through REST and judges it at its own time;
+   any range it cannot read withholds `CORROBORATED` and is named in `no_data`. Repros: `claude_probe/item11_graph_unavailable_check.py`,
+   `claude_probe/item11_variants_check.py`. Residual: when one range is unreadable the fallback stops at the cap, so a
+   forger who forces it gets `CONSISTENT, NOT CONFIRMED` rather than `UNSUPPORTED`.
 9. ~~Archive sightings bound to the wrong repo~~ **fixed in round 8** (Codex round 7 finding): a Software Heritage visit of an earlier repo
    at the same URL counts as today's first sighting (72 to 1,186 days early in four public repos). Bind
    sightings to the numeric repo ID or to a matched revision.
@@ -150,5 +154,11 @@ New proof paths, each with must-fire and must-not-fire tests and no new proof on
 control pairs: interior content snapshots (E2), a deletion snapshot's parent (E5a), exact twins on page 2 and the last
 page of the new history (E5c), and interleaved dangling-pool tips (E5d). Both E5a and E5c first read a fixed position in a list the forger shapes (pattern 2); Codex round 16 replaced them with
 a bounded walk to the last substantive replaced snapshot and depth-independent exact-twin matching from the full git graph
-(`%T` tree SHAs, hex only). **Open:** perturbed (normalized-match) twins are still compared only within the first 100
-new commits (`open_probe/n6_deep_padding_variant.py`).
+(`%T` tree SHAs, hex only). Perturbed (normalized-match) twins were then compared only within the first 100 new commits;
+round 17 below closed that.
+Codex round 17 (`7aeb0d8ff19e`) searches perturbed twins across the whole new history, closing padding depth
+(`claude_probe/n6_deep_padding_variant.py`). **Still open, all from reading content through REST at 2 requests a file:**
+the normalized match reads at most 12 files and needs half of the old tree, so a whitespace-perturbed project of more
+than ~24 files is never proved; the deep search needs an identical path set (one added file hides a deep twin); and
+40 same-path decoys exhaust its 32-listing, 6-normalization budget (`open_probe/n6_shape_variant.py`,
+`open_probe/n6_decoy_variant.py`). Reading blobs over git transport would remove all three limits.
