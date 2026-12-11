@@ -634,3 +634,16 @@ among the sampled content targets (checked directly: eleven C10 findings and C15
 
 Supervisor (Claude): `_label_proofs` looked each rule up in a fixed table, so any future proof rule missing from it would
 crash every scan that hit it. Made it tolerant (unknown rules stay unlabeled and are named in `no_data`), with a test.
+
+## Round 25 (Codex: content checks on late-delivered snapshots, 2026-12-11)
+
+B7 now keeps collecting every stale delivery (it still returns the first, so verdicts are unchanged) and hands those
+commits' snapshots to the content checks: up to eight distinct trees per repo (oldest claim, largest lag, keyed draws
+across one-year bands and one unrestricted draw), blobs over git with a 32-read REST fallback, registry dates cached per
+scan. `remotecraftr/TradeGPT` went from `UNSUPPORTED` to `CONTRADICTED` (claim A); `cedx-agent` stayed `CONTRADICTED`.
+Replay: 118 repos and 91 controls, no verdict or proof changed; the new targets ran on 26 repos at a median of 8 REST
+calls and 1 git transfer. 733 GitHub requests.
+
+Supervisor (Claude): read the B7 change (early returns replaced by "first stale hit wins", returned at the end); verified
+both repos live: TradeGPT was caught on a different late snapshot than in Codex's run (2021-09 commit pinning Django 4.2
+and pandas 2.0), as the keyed selection intends. Note for ad-hoc runs: `scan.py` reads `GH_TOKEN`, not `BDSCAN_GH`.

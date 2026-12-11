@@ -198,6 +198,9 @@ old limits (`open_probe/n6_shape_variant.py`, `open_probe/n6_decoy_variant.py` r
 `dev-sas002/cedx-agent` (created 2026-11) is `CONTRADICTED` with claim A: a commit dated 2023-03-09 pins `pypdf==7.0.0`
 (published 2026-11-06) and uses `python:3.12-slim` (first pullable digest 2023-10-03); its tests use GPT-4o mini (July
 2024). `remotecraftr/TradeGPT` is backdated the same way (its 2020-10 snapshot holds `python:3.10-slim`, first pullable
-2021-10, and a README matching a 2025 fork), but the scan only reaches `UNSUPPORTED`: content checks sample the head, the
-oldest commit and two interior snapshots, and none was `192de867`. **Open (recall):** content checks should also cover the
-snapshots of commits that B7 found delivered late. Evidence: `codex_probe/round24/REPORT.md`.
+2021-10, and a README matching a 2025 fork), and since Codex round 25 it is `CONTRADICTED` with claim A too: content checks now also read up to eight snapshots of
+commits B7 found delivered late (or, without a graph, commits older than the first outside record), chosen by oldest
+claim, largest lag and keyed draws across one-year bands, so a forger cannot steer which are read; `no_data` reports
+`read N of M`. Residual: one inconsistent snapshot among many distinct late trees can go unread. No verdict changed on
+the 118-repo replay or the 91 controls (the new targets ran on 25 of the 32 `UNSUPPORTED` repos). Evidence:
+`codex_probe/round24/REPORT.md`, `codex_probe/round25/REPORT.md`.

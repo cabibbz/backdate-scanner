@@ -101,6 +101,113 @@ class _RewriteFixture:
         return raw + hashlib.sha1(raw).digest()
 
 
+class Round25Tests(unittest.TestCase):
+    def interior(self, honest=False, logged=True):
+        dates = [f"2018-01-0{i}T00:00:00Z" for i in range(1, 8)] + ["2025-01-01T00:00:00Z"]
+        if honest:
+            dates[3] = "2020-01-04T00:00:00Z"
+        commits = [dict(_commit(str(i), date, f"tree{i}"), parents=[{"sha": str(i-1)}] if i else [])
+                   for i, date in enumerate(dates)]
+        # The first push already trips B7. The package is introduced in the second.
+        events = [dict(ref="refs/heads/main", activity_type="push", before="0" * 40, after="2",
+                       timestamp="2024-01-01T00:00:00Z", id=1),
+                  dict(ref="refs/heads/main", activity_type="push", before="2", after="7",
+                       timestamp=dates[-1], id=2)]
+        trees_read = []
+        def api(path, headers=False, **kwargs):
+            value = []
+            if path == "/repos/test/late":
+                value = dict(default_branch="main", created_at=dates[-1], private=False)
+            elif "/commits?" in path:
+                value = list(reversed(commits))
+            elif "/git/trees/" in path:
+                tree = path.split("/")[-1].split("?")[0]
+                trees_read.append(tree)
+                value = {"tree": [dict(type="blob", path="requirements.txt", sha="package", size=14)]
+                         if tree == "tree3" else []}
+            elif "/git/blobs/" in path:
+                value = {"content": base64.b64encode(b"example==2.0").decode()}
+            return (value, {}) if headers else value
+        with patch.object(scan, "api", api), patch.object(scan, "check_swh_anchor", return_value=None), patch.object(
+                scan, "_pypi_release_ts", return_value=scan.iso_ts("2019-01-01")), patch.object(
+                scan, "fetch_activity_prioritized", return_value=([], [], [], events if logged else [], [], {})):
+            result = scan.scan("test/late")
+        self.assertIn("tree3", trees_read)
+        return result
+
+    def test_late_interior_pin(self):
+        r = self.interior()
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        self.assertTrue(any(p.startswith("C10 3 ") for p in r["contradictions"]))
+        self.assertEqual(r["claims"], ["A"])
+
+    def test_honestly_dated_interior_pin(self):
+        self.assertEqual(self.interior(honest=True)["contradictions"], [])
+
+    def test_pre_sighting_without_deliveries(self):
+        self.assertEqual(self.interior(logged=False)["claims"], ["A"])
+
+    def test_late_tree_sampling_is_order_independent_and_date_sensitive(self):
+        late = scan._LateSnapshots()
+        for i in range(40):
+            stamp = scan.iso_ts(f"{2000 + i % 6}-01-15") + i
+            late.observe(str(i), (stamp, [], stamp, f"tree{i}"), stamp + i * scan.DAY)
+        oldest = _commit("other", "2000-01-15T00:00:00Z", "tree0")
+        chosen, total = late.select([oldest])
+        self.assertEqual(total, 39)
+        self.assertNotIn("tree0", chosen)
+        self.assertIn("tree6", chosen)   # oldest additional content claim
+        self.assertIn("tree39", chosen)  # largest delivery lag
+        self.assertEqual(len(set(chosen)), scan.MAX_LATE_TREES)
+        late.by_tree = dict(reversed(late.by_tree.items()))
+        self.assertEqual(late.select([oldest])[0], chosen)
+        oldest["commit"]["committer"]["date"] = "2010-01-15T00:00:00Z"
+        self.assertIn("tree0", late.select([oldest])[0])
+
+    def test_late_content_fallback_budget_shared_across_trees(self):
+        late = scan._LateSnapshots()
+        stamp = scan.iso_ts("2020-01-01")
+        for i in range(12):
+            late.observe(str(i), (stamp, [], stamp, f"tree{i}"), stamp + 100 * scan.DAY)
+        reads = []
+        def api(path):
+            if "/git/trees/" in path:
+                tree = path.split("/")[-1].split("?")[0]
+                return dict(tree=[dict(type="blob", path=f"p{j}/requirements.txt", sha=f"{tree}_{j}", size=20)
+                                  for j in range(20)])
+            reads.append(path)
+            return dict(content=base64.b64encode(b"example>=2.0").decode())
+        out = dict(contradictions=[], notes=[], no_data=[])
+        with patch.object(scan, "api", api):
+            late.inspect("o/r", [], {}, False, out)
+        self.assertEqual(len(set(reads)), scan.MAX_LATE_REST_BLOBS)
+        self.assertEqual(len(reads), len(set(reads)))
+        self.assertTrue(any("read 8 of 12" in n for n in out["no_data"]))
+        self.assertTrue(any("of 20 eligible distinct blobs" in n for n in out["no_data"]))
+
+    def test_shared_manifest_and_workflow_use_one_git_batch(self):
+        pack = _RewriteFixture()
+        pin = pack.put(b"blob", b"example==2.0")
+        workflow = pack.put(b"blob", b"steps:\n  - uses: actions/checkout@v4")
+        late = scan._LateSnapshots()
+        date = scan.iso_ts("2020-01-01")
+        for tree in ("first", "second"):
+            late.observe(tree, (date, [], date, tree), date + 100 * scan.DAY)
+        entries = [dict(type="blob", path="requirements.txt", sha=pin, size=12),
+                   dict(type="blob", path=".github/workflows/ci.yml", sha=workflow, size=38)]
+        out = dict(contradictions=[], notes=[], no_data=[])
+        with patch.object(scan, "_rewrite_pack", pack.pack), patch.object(
+                scan, "api", return_value={"tree": entries}) as rest, patch.object(
+                scan, "_pypi_release_ts", return_value=date + 90 * scan.DAY) as registry:
+            late.inspect("o/r", [], {}, True, out)
+        self.assertEqual(pack.calls, [(False, 2)])
+        self.assertEqual(rest.call_count, 2)
+        registry.assert_called_once_with("example", "2.0")
+        for sha in ("first", "second"):
+            for rule in ("C10", "C19"):
+                self.assertTrue(any(p.startswith(f"{rule} {sha} ") for p in out["contradictions"]))
+
+
 class Round24Tests(unittest.TestCase):
     def test_unknown_rule_prefix_does_not_crash_labeling(self):
         out = {"contradictions": ["Z9 abc dated 2020-01-01 something", "C10 def dated 2020-01-01 pins x"], "notes": [], "no_data": []}
@@ -2895,6 +3002,7 @@ if __name__ == "__main__":
     args, rest = ap.parse_known_args()
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(Round25Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round24Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round23Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round21Tests))

@@ -26,7 +26,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import ChainMap
+from collections import ChainMap, defaultdict
+from typing import NamedTuple
+from contextlib import contextmanager
 from graphlib import CycleError, TopologicalSorter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -132,6 +134,9 @@ CONTENT_SAMPLE_KEY = (bytes.fromhex(os.environ["BDSCAN_SAMPLE_KEY"]) if re.fullm
 MANIFEST_RE = re.compile(
     r"(^|/)(requirements[^/]*\.txt|package-lock\.json|cargo\.lock|cargo\.toml|pnpm-lock\.yaml|poetry\.lock|go\.mod|uv\.lock)$", re.I,
 )
+
+MAX_LATE_TREES = 8
+MAX_LATE_REST_BLOBS = 32
 
 MAX_PKG_LOOKUPS = 12           # max external registry lookups per repo
 BLOB_OVERLAP_MIN_FILES = 1     # minimum shared (path, sha) blobs for perturbed twin check
@@ -1708,6 +1713,76 @@ def _rewrite_pack(name, wants, trees_only, deadline, meter):
         conn.close()
 
 
+@contextmanager
+def _bare_pack_reader(name, deadline, meter):
+    # Explicit cwd; ignore repository overrides, global config, templates and replace objects.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1",
+               GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+    with tempfile.TemporaryDirectory(prefix="bdscan_content_") as tmp:
+        def git(args, data=b"", limit=8 << 20):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("content deadline")
+            with tempfile.TemporaryFile() as src:
+                src.write(data)
+                src.seek(0)
+                with subprocess.Popen(["git", "--no-lazy-fetch", "-c", "core.hooksPath=" + os.devnull, *args],
+                                      cwd=tmp, env=env, stdin=src, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL) as proc:
+                    timer = threading.Timer(remaining, proc.kill)
+                    timer.start()
+                    try:
+                        out = proc.stdout.read(limit + 1)
+                        if len(out) > limit:
+                            raise ValueError("Git output limit")
+                        if proc.wait(timeout=max(0.01, deadline - time.monotonic())):
+                            raise ValueError("local Git object unavailable")
+                        return out
+                    finally:
+                        timer.cancel()
+                        if proc.poll() is None:
+                            proc.kill()
+
+        def install(wants, trees_only):
+            pack = _rewrite_pack(name, wants, trees_only, deadline, meter)
+            git(["index-pack", "--threads=1", "--stdin"], pack)
+
+        git(["init", "--bare", "--quiet", "--template="])
+        yield git, install
+
+
+def _pack_blob_bodies(git, blobs):
+    ids = sorted(blobs)
+    query = b"".join(s.encode() + b"\n" for s in ids)
+    sizes = git(["cat-file", "--batch-check"], query).splitlines()
+    total = 0
+    if len(sizes) != len(ids):
+        raise ValueError("incomplete Git blob headers")
+    for sha, line in zip(ids, sizes):
+        oid, typ, size = line.split()
+        if oid != sha.encode() or typ != b"blob" or not size.isdigit():
+            raise ValueError("unexpected Git object")
+        if int(size) > 4 << 20:
+            raise ValueError("individual blob exceeds 4 MiB")
+        total += int(size)
+    if total > REWRITE_EXPANDED_BYTES:
+        raise ValueError("expanded blob size limit")
+    raw = git(["cat-file", "--batch"], query, total + sum(len(s) + 2 for s in sizes))
+    pos = 0
+    for sha, header in zip(ids, sizes):
+        if not raw.startswith(header + b"\n", pos):
+            raise ValueError("Git blob header mismatch")
+        pos += len(header) + 1
+        size = int(header.rsplit(b" ", 1)[1])
+        body = raw[pos:pos+size]
+        pos += size
+        if len(body) != size or raw[pos:pos+1] != b"\n":
+            raise ValueError("incomplete Git blob")
+        pos += 1
+        yield sha, body
+
+
 def _read_rewrite_trees(name, commits, no_data, *, sources=None, known_paths=(), meter=None, seconds=REWRITE_CONTENT_SECONDS):
     """Materialize only bare Git objects. Object text and path bytes never enter Git argument parsing."""
     if not commits or not all(_GIT_OID.fullmatch(oid) for pair in commits.items() for oid in pair):
@@ -1715,42 +1790,9 @@ def _read_rewrite_trees(name, commits, no_data, *, sources=None, known_paths=(),
     deadline = time.monotonic() + min(seconds, REWRITE_CONTENT_SECONDS)
     if meter is None:
         meter = {"bytes": 0, "requests": 0, "limit": REWRITE_PACK_BYTES}
-    # Explicit cwd; ignore repository overrides, global config, templates and replace objects.
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1",
-               GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
     result = {}
     try:
-        with tempfile.TemporaryDirectory(prefix="bdscan_content_") as tmp:
-            def git(args, data=b"", limit=8 << 20):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("content deadline")
-                with tempfile.TemporaryFile() as src:
-                    src.write(data)
-                    src.seek(0)
-                    with subprocess.Popen(["git", "--no-lazy-fetch", "-c", "core.hooksPath=" + os.devnull, *args],
-                                          cwd=tmp, env=env, stdin=src, stdout=subprocess.PIPE,
-                                          stderr=subprocess.DEVNULL) as proc:
-                        timer = threading.Timer(remaining, proc.kill)
-                        timer.start()
-                        try:
-                            out = proc.stdout.read(limit + 1)
-                            if len(out) > limit:
-                                raise ValueError("Git output limit")
-                            if proc.wait(timeout=max(0.01, deadline - time.monotonic())):
-                                raise ValueError("local Git object unavailable")
-                            return out
-                        finally:
-                            timer.cancel()
-                            if proc.poll() is None:
-                                proc.kill()
-
-            def install(wants, trees_only):
-                pack = _rewrite_pack(name, wants, trees_only, deadline, meter)
-                git(["index-pack", "--threads=1", "--stdin"], pack)
-
-            git(["init", "--bare", "--quiet", "--template="])
+        with _bare_pack_reader(name, deadline, meter) as (git, install):
             install(set(commits.values()), True)
             query = b"".join(oid.encode() + b"^{tree}\n" for oid in commits.values())
             roots = git(["cat-file", "--batch-check"], query).splitlines()
@@ -1791,35 +1833,9 @@ def _read_rewrite_trees(name, commits, no_data, *, sources=None, known_paths=(),
                 install(blobs, False)
             hashes = {}
             if blobs:
-                ids = sorted(blobs)
-                query = b"".join(s.encode() + b"\n" for s in ids)
-                sizes = git(["cat-file", "--batch-check"], query).splitlines()
-                total = 0
-                if len(sizes) != len(ids):
-                    raise ValueError("incomplete Git blob headers")
-                for sha, line in zip(ids, sizes):
-                    oid, typ, size = line.split()
-                    if oid != sha.encode() or typ != b"blob" or not size.isdigit():
-                        raise ValueError("unexpected Git object")
-                    if int(size) > 4 << 20:
-                        raise ValueError("individual blob exceeds 4 MiB")
-                    total += int(size)
-                if total > REWRITE_EXPANDED_BYTES:
-                    raise ValueError("expanded blob size limit")
-                raw = git(["cat-file", "--batch"], query, total + sum(len(s) + 2 for s in sizes))
-                pos = 0
-                for sha, header in zip(ids, sizes):
-                    if not raw.startswith(header + b"\n", pos):
-                        raise ValueError("Git blob header mismatch")
-                    pos += len(header) + 1
-                    size = int(header.rsplit(b" ", 1)[1])
-                    body = raw[pos:pos+size]
-                    pos += size
-                    if len(body) != size or raw[pos:pos+1] != b"\n":
-                        raise ValueError("incomplete Git blob")
-                    pos += 1
+                for sha, body in _pack_blob_bodies(git, blobs):
                     norm = sha if b"\0" in body else _norm_blob_hash(body)
-                    hashes[sha] = (norm, size)
+                    hashes[sha] = (norm, len(body))
             for tree, listing in listings.items():
                 result[tree] = [dict(path=path, sha=sha, norm=hashes[sha][0], size=hashes[sha][1]) if sha in hashes
                                 else dict(path=path, sha=sha) for path, sha in listing.items()]
@@ -2762,6 +2778,10 @@ def _select_content(candidates, limit):
     return chosen
 
 
+def _selected_content(groups):
+    return set().union(*(_select_content(entries, CONTENT_LIMITS[kind]) for kind, entries in groups.items()))
+
+
 def _read_content_blobs(name, oids, cache):
     def read(oid):
         result = api(f"/repos/{name}/git/blobs/{oid}")
@@ -2775,7 +2795,8 @@ def _read_content_blobs(name, oids, cache):
             cache.update(zip(missing, pool.map(read, missing)))
 
 
-def check_content_epochs(name, commit_obj, check_external=True, *, no_data=None, blob_cache=None):
+def check_content_epochs(name, commit_obj, check_external=True, *, no_data=None, blob_cache=None,
+                         tree_data=None, release_dates=None):
     """Class C content checks on a commit's tree:
     - File/lockfile path birth epochs (C8)
     - Lockfile format version epochs (C8)
@@ -2794,7 +2815,7 @@ def check_content_epochs(name, commit_obj, check_external=True, *, no_data=None,
     # to guarantee zero FP on legitimate cherry-picks/rebases!
     claim_ts = max(ad, cd)
 
-    tree = api(f"/repos/{name}/git/trees/{tree_sha}?recursive=1")
+    tree = tree_data if tree_data is not None else api(f"/repos/{name}/git/trees/{tree_sha}?recursive=1")
     if not tree or "tree" not in tree:
         if no_data is not None:
             no_data.append(f"content {sha[:10]}: tree unavailable")
@@ -2819,11 +2840,8 @@ def check_content_epochs(name, commit_obj, check_external=True, *, no_data=None,
 
     # 2. Manifests & lockfiles: format epochs + pinned registry release dates
     candidates = _content_candidates(blobs, claim_ts < iso_ts("2020-06-01"))
-    selected = set()
-    for kind, entries in candidates.items():
-        selected.update(_select_content(entries, CONTENT_LIMITS[kind]))
     cache = {} if blob_cache is None else blob_cache
-    _read_content_blobs(name, selected, cache)
+    _read_content_blobs(name, _selected_content(candidates), cache)
 
     def covered(kind):
         entries = candidates[kind]
@@ -2875,8 +2893,13 @@ def check_content_epochs(name, commit_obj, check_external=True, *, no_data=None,
 
         def lookup(item):
             mpath, eco, pkg, ver = item
-            fn = {"pypi": _pypi_release_ts, "npm": _npm_release_ts, "crates": _crates_release_ts, "go": _goproxy_release_ts}[eco]
-            rel_t = fn(pkg, ver)
+            key = (eco, pkg, ver)
+            rel_t = release_dates.get(key) if release_dates is not None else None
+            if rel_t is None:
+                fn = {"pypi": _pypi_release_ts, "npm": _npm_release_ts, "crates": _crates_release_ts, "go": _goproxy_release_ts}[eco]
+                rel_t = fn(pkg, ver)
+                if release_dates is not None and rel_t is not None:
+                    release_dates[key] = rel_t
             return (mpath, eco, pkg, ver, rel_t)
 
         with ThreadPoolExecutor(6) as pool:
@@ -3249,7 +3272,7 @@ def _restore_delivery_graph(name, graph, events, head, messages, no_data):
 
 def _stale_default_arrival(name, branch, head, commits, creations, pushes, observed, inherited,
                            prs, releases, notes, no_data, deliveries_truncated=False,
-                           trunc_boundary=None, created=None, deletions=None, fetch_graph=None):
+                           trunc_boundary=None, created=None, deletions=None, fetch_graph=None, late=None):
     """Find a stale delivery using pinned Git history and times observed on the default ref.
     Returns (stale_note_or_None, cap_note_or_None).
     - stale_note: committer-date staleness (>30d) -> drives UNSUPPORTED.
@@ -3426,6 +3449,8 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
     if fallback:
         no_data.append("B7 default-branch graph incomplete: checking pinned REST delivery ranges")
         unread_cap = _restore_delivery_graph(name, graph, events, head, msg_by_sha, no_data)
+    if late is not None:
+        late.graph_incomplete = bool(unread_cap)
     # Round 11 #1: fetch old-ref tips separately and best-effort so one unservable/GC'd
     # old-ref object never breaks the required default-branch graph.
     extra_old_tips = prior_ref_tips - set(graph)
@@ -3713,6 +3738,8 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                     eff_t = min(ev_t, observed.get(s, ev_t), old_bounds.get(s, ev_t))
                     c_date = local_graph[s][0]
                     if eff_t - c_date > STALE_ARRIVAL_DAYS * DAY:
+                        if late is not None:
+                            late.observe(s, local_graph[s], eff_t)
                         old_stale.add((c_date, s, eff_t, e.get("activity_type", "push"), ev_tip, old_short))
                     else:
                         a_date = _adate(local_graph[s])
@@ -3848,6 +3875,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                         f"corroboration withheld: {branch} force_push on {day(when)} rewrote commit {oldest_fp[:10]} "
                         f"with preserved dates ({day(fp_date)}); date-preserving history rewrites cannot be corroborated",
                     )
+        prior_stale_hit = None
         anchors_covered = set()
         if (candidates or author_candidates) and kind == "branch_creation":
             anchors = historical_anchor(tip, when, added | prior)
@@ -3858,7 +3886,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                 author_candidates -= anchors_covered
             if candidates or author_candidates:
                 prior_cov, prior_stale_hit, prior_cap_hit = _prior_ref_redelivery(tip, when, added | prior, graph)
-                if prior_stale_hit:
+                if prior_stale_hit and late is None:
                     return prior_stale_hit
                 if prior_cap_hit:
                     record_cap(*prior_cap_hit)
@@ -3882,6 +3910,11 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                     f"committer date {day(ex_date)} ({lag:,.0f} days before delivery); long-lived feature branches look the same",
                 )
             candidates = filtered
+        if late is not None:
+            for sha in candidates:
+                late.observe(sha, graph[sha], min(when, observed.get(sha, when)))
+        if prior_stale_hit:
+            return prior_stale_hit
         if candidates:
             sha = min(candidates, key=lambda s: (graph[s][0], s))
             return report(sha, graph[sha][0], when, kind, tip)
@@ -3896,6 +3929,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             )
         return None
 
+    first_stale = None
     prior, previous, last_time = set(), None, None
     for event in events:
         tip, base, when = event["after"], event.get("before"), ts(event["timestamp"])
@@ -3908,8 +3942,7 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
             before = _reachable(graph, base)
             if previous in before:
                 hit = inspect(base, last_time, "push interval", prior)
-                if hit:
-                    return hit, best_cap()
+                first_stale = first_stale or hit
             # Mid-stream truncation (Claude round 5): if any delivery stream was truncated
             # at or before `when`, commits that arrived in the unread gap between `previous`
             # and `base` could have arrived as late as `when`. Cap CORROBORATED if any such
@@ -3944,16 +3977,14 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
         if ev_kind == "force_push" and base and base != zero and base in graph:
             prior = prior | _reachable(graph, base)
         hit = inspect(tip, when, ev_kind, prior, base=base if (base and base in graph) else None)
-        if hit:
-            return hit, best_cap()
+        first_stale = first_stale or hit
         prior.update(_reachable(graph, tip, prior))
         previous, last_time = tip, when
     # Anything reachable now but absent at the last logged state arrived after that state.
     # Use the interval's lower bound. Never assign today's time to a historical delivery.
     if head in graph and previous is not None and head != previous and previous in _reachable(graph, head):
         hit = inspect(head, last_time, "push interval", prior)
-        if hit:
-            return hit, best_cap()
+        first_stale = first_stale or hit
         if trunc_boundary is not None:
             added_unread = [
                 s for s in _reachable(graph, head, prior)
@@ -3976,9 +4007,109 @@ def _stale_default_arrival(name, branch, head, commits, creations, pushes, obser
                     f"{len(added_unread)} later commit(s) (oldest {oldest_un[:10]} claiming {day(un_date)}) "
                     f"arrived in the unread window",
                 )
-        return None, best_cap()
-    return None, best_cap()
+    return first_stale, best_cap()
 
+
+
+class _SnapshotClaim(NamedTuple):
+    date: float
+    negative_lag: float
+    sha: str
+    author: float
+    committer: float
+
+
+class _LateSnapshots:
+    def __init__(self):
+        self.graph_incomplete = True  # Includes repositories with no logged deliveries.
+        self.by_tree = {}
+        self.release_dates = {}
+
+    def observe(self, sha, entry, when):
+        if len(entry) < 4 or not entry[3]:
+            return
+        cd, _, ad, tree = entry
+        # An earlier conservative content date subsumes a later claim on the same tree.
+        row = _SnapshotClaim(max(ad, cd), -(when - cd), sha, ad, cd)
+        if tree not in self.by_tree or row < self.by_tree[tree]:
+            self.by_tree[tree] = row
+
+    def select(self, existing):
+        checked = {}
+        for c in existing:
+            tree = (c["commit"].get("tree") or {}).get("sha")
+            checked[tree] = min(checked.get(tree, float("inf")), max(commit_dates(c)[:2]))
+        eligible = {tree: row for tree, row in self.by_tree.items()
+                    if row.date < checked.get(tree, float("inf"))}
+        if len(eligible) <= MAX_LATE_TREES:
+            return sorted(eligible), len(eligible)
+        # Dates prioritize two witnesses. Neither dates, tree order, nor caller-supplied
+        # commit messages determine the remaining places in the sample.
+        rank = {tree: _content_sample_key(tree) for tree in eligible}
+        oldest = min(eligible, key=lambda t: (eligible[t].date, rank[t]))
+        largest = min(eligible, key=lambda t: (eligible[t].negative_lag, rank[t]))
+        selected = list(dict.fromkeys((oldest, largest)))
+        # A dense burst of deliveries in one era should not crowd out sparse older
+        # work. Reserve a global draw as well, so every remaining tree has a chance.
+        years = defaultdict(list)
+        for tree, row in eligible.items():
+            years[int(row.date // (365.25 * DAY))].append(tree)
+        for tree in selected:
+            years.pop(int(eligible[tree].date // (365.25 * DAY)), None)
+        for year in heapq.nsmallest(MAX_LATE_TREES - len(selected) - 1, years,
+                                    key=lambda y: _content_sample_key(str(y))):
+            selected.append(min(years[year], key=rank.__getitem__))
+        selected.extend(heapq.nsmallest(MAX_LATE_TREES - len(selected), eligible.keys() - set(selected),
+                                        key=rank.__getitem__))
+        return selected, len(eligible)
+
+    def inspect(self, name, existing, cache, external, out):
+        trees, eligible = self.select(existing)
+        snapshots = []
+        wanted = set()
+        for tree in trees:
+            claim = self.by_tree[tree]
+            sha = claim.sha
+            try:
+                author = dt.datetime.fromtimestamp(claim.author, dt.timezone.utc).isoformat()
+                committer = dt.datetime.fromtimestamp(claim.committer, dt.timezone.utc).isoformat()
+            except (ValueError, OverflowError, OSError):
+                out["no_data"].append(f"content {sha[:10]}: unrepresentable Git timestamp")
+                continue
+            listing = api(f"/repos/{name}/git/trees/{tree}?recursive=1")
+            if not isinstance(listing, dict) or "tree" not in listing:
+                out["no_data"].append(f"content {sha[:10]}: tree unavailable")
+                continue
+            commit = dict(sha=sha, commit=dict(author=dict(date=author), committer=dict(date=committer),
+                                               tree=dict(sha=tree)))
+            blobs = (e for e in listing["tree"] if e.get("type") == "blob")
+            groups = _content_candidates(blobs, claim.date < iso_ts("2020-06-01"))
+            wanted.update(_selected_content(groups))
+            snapshots.append((commit, listing))
+        if len(snapshots) < eligible:
+            out["no_data"].append(f"late snapshot content: read {len(snapshots)} of {eligible} eligible distinct tree listings "
+                                  f"(BDSCAN_SAMPLE_KEY={CONTENT_SAMPLE_KEY.hex()})")
+        missing = wanted - cache.keys()
+        if missing and (api is _github_api or _rewrite_pack is not _github_pack):
+            deadline = time.monotonic() + REWRITE_CONTENT_SECONDS
+            meter = {"requests": 0, "bytes": 0, "limit": REWRITE_PACK_BYTES}
+            try:
+                with _bare_pack_reader(name, deadline, meter) as (git, install):
+                    install(missing, False)
+                    for oid, body in _pack_blob_bodies(git, missing):
+                        cache[oid] = body.decode("utf-8", "replace")
+            except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
+                out["no_data"].append(f"late snapshot Git blobs unavailable ({type(exc).__name__}); bounded REST fallback")
+        remaining = wanted - cache.keys()
+        fallback = set(heapq.nsmallest(MAX_LATE_REST_BLOBS, remaining, key=_content_sample_key))
+        _read_content_blobs(name, fallback, cache)
+        # Keep the content checker from retrying past the shared fallback budget.
+        cache.update(dict.fromkeys(remaining - fallback))
+        for c, listing in snapshots:
+            hits, notes = check_content_epochs(name, c, check_external=external, no_data=out["no_data"],
+                                               blob_cache=cache, tree_data=listing, release_dates=self.release_dates)
+            out["contradictions"].extend(hits)
+            out["notes"].extend(notes)
 
 
 def _content_targets(head, oldest, sample):
@@ -4197,13 +4328,14 @@ def scan(name, check_external=True, use_clone=False):
 
     prs = api(f"/repos/{name}/pulls?state=all&sort=created&direction=asc&per_page=5") or []
     releases = api(f"/repos/{name}/releases?per_page=5") or []
+    late = _LateSnapshots()
     stale_note, b7_cap_note = _stale_default_arrival(
         name, default_branch, newest[0]["sha"], sample, cres, pushes_def,
         earliest_present, fork_floors, prs, releases, out["notes"], out["no_data"],
         deliveries_truncated=bool(act_meta.get("deliveries_def_truncated")),
         trunc_boundary=act_meta.get("deliveries_trunc_boundary"),
         created=created,
-        deletions=dels, fetch_graph=fetch_graph,
+        deletions=dels, fetch_graph=fetch_graph, late=late,
     )
     # Preserve B7's priority for required default-ref tips. Fetch remaining historical
     # refs together, best-effort, without re-fetching the default graph per rewrite.
@@ -4320,11 +4452,10 @@ def scan(name, check_external=True, use_clone=False):
     content_cache = {}
     for target in content_targets:
         c_hits, c_notes = check_content_epochs(name, target, check_external=check_external,
-                                               no_data=out["no_data"], blob_cache=content_cache)
+                                               no_data=out["no_data"], blob_cache=content_cache, release_dates=late.release_dates)
         out["contradictions"].extend(c_hits)
         out["notes"].extend(c_notes)
 
-    _label_proofs(out)
 
     # ---- Anchors: independent server-clock sightings
     # Codex Finding #4: filter candidate GitHub-signed commits through GraphQL `wasSignedByGitHub`
@@ -4424,6 +4555,13 @@ def scan(name, check_external=True, use_clone=False):
 
     label, first_sighting = min(sightings, key=lambda s: s[1])
     out["first_sighting"] = f"{day(first_sighting)} ({label})"
+    if late.graph_incomplete:
+        for c in sample:
+            ad, cd, _ = commit_dates(c)
+            if max(ad, cd) < first_sighting - DAY:
+                late.observe(c["sha"], (cd, (), ad, (c["commit"].get("tree") or {}).get("sha")), first_sighting)
+    late.inspect(name, content_targets, content_cache, check_external, out)
+    _label_proofs(out)
     gap = (first_sighting - claimed_first) / DAY
     repo_gap = (pre_repo_floor - claimed_first) / DAY
     before = sum(d < first_sighting - DAY for d in all_dates)
