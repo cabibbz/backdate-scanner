@@ -623,3 +623,14 @@ Supervisor (Claude): verified both live re-scans. Codex's update to `claude_prob
 `UNSUPPORTED` both with and without decoys, so it no longer tested decoy resistance (its evidence was a runner label, now
 a note). Switched its evidence to `uses: actions/checkout@v4`, which stays proof: without decoys the forger is
 `CONTRADICTED`, and the decoys still do not hide it.
+
+## Round 24 (Codex: claim types on every proof, two C15 hits adjudicated, 2026-12-11)
+
+Every proof line now carries `[A: the work]`, `[B: the commit object]` or `[C: the history GitHub served]`, the result
+gains `claims` and `proof_summary`, and C17 is labelled a forward clock. Both round-22 C15 hits are true positives for
+their dated snapshots: `dev-sas002/cedx-agent` is `CONTRADICTED` live (C10 `pypdf==7.0.0`, published 2026-11-06, in a
+2023-03 commit, plus C15); `remotecraftr/TradeGPT` is `UNSUPPORTED` live because the backdated snapshot `192de867` was not
+among the sampled content targets (checked directly: eleven C10 findings and C15). 285 GitHub requests.
+
+Supervisor (Claude): `_label_proofs` looked each rule up in a fixed table, so any future proof rule missing from it would
+crash every scan that hit it. Made it tolerant (unknown rules stay unlabeled and are named in `no_data`), with a test.

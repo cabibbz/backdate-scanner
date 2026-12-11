@@ -101,6 +101,73 @@ class _RewriteFixture:
         return raw + hashlib.sha1(raw).digest()
 
 
+class Round24Tests(unittest.TestCase):
+    def test_unknown_rule_prefix_does_not_crash_labeling(self):
+        out = {"contradictions": ["Z9 abc dated 2020-01-01 something", "C10 def dated 2020-01-01 pins x"], "notes": [], "no_data": []}
+        scan._label_proofs(out)
+        self.assertEqual(out["claims"], ["A"])
+        self.assertIn("Z9 abc dated 2020-01-01 something", out["contradictions"])
+        self.assertTrue(any("Z9" in n for n in out["no_data"]))
+        out = {"contradictions": ["Z9 only"], "notes": [], "no_data": []}
+        scan._label_proofs(out)
+        self.assertEqual(out["claims"], [])
+        self.assertEqual(out["contradictions"], ["Z9 only"])
+
+    def test_c10_and_b1_report_strongest_claim(self):
+        # Exercise the normal scan and text report with a package-clock witness
+        # on a repository that also has a real exact-twin fixture.
+        hit = "C10 abc dated 2020-01-01 pins pypi:example==2 in requirements.txt, but that version was published 2022-01-01"
+        with patch.object(scan, "check_content_epochs", return_value=([hit], [])):
+            result = Round21Tests().scan_topic("exact")
+        self.assertEqual(result["claims"], ["A", "C"])
+        self.assertTrue(any(p.startswith("B1 topic ") and "[C: " in p for p in result["contradictions"]))
+        self.assertTrue(any(p.startswith("C10 ") and "[A: " in p for p in result["contradictions"]))
+        self.assertTrue(result["proof_summary"].startswith("Proof concerns: the work"))
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            scan.print_report(result)
+        self.assertEqual(output.getvalue().count(result["proof_summary"]), 1)
+
+    def test_c7_object_and_c17_forward_direction(self):
+        c = _commit("a" * 40, "2018-01-05T12:00:00Z")
+        c["commit"]["verification"]["signature"] = "-----BEGIN SSH SIGNATURE-----"
+        hits = scan.check_commit_metadata(c)
+        for held, now in [({c["sha"]: scan.iso_ts("2018-01-01")}, "2018-02-01"),
+                          ({}, "2018-01-01")]:
+            with self.subTest(held=bool(held)):
+                forward = scan._check_future_vs_server([c], held, now_ts=scan.iso_ts(now))
+                with patch.object(scan, "check_commit_metadata", return_value=hits), patch.object(
+                        scan, "_check_future_vs_server", return_value=forward):
+                    result = Round21Tests().scan_topic("exact")
+                self.assertEqual(result["claims"], ["B", "C"])
+                self.assertTrue(any(p.startswith("C7 ") and "[B: " in p for p in result["contradictions"]))
+                line = next(p for p in result["contradictions"] if p.startswith("C17 "))
+                self.assertIn("[B: ", line)
+                self.assertIn("forward clock", line)
+                self.assertIn("commit object", result["proof_summary"])
+                self.assertIn("forward clock", result["proof_summary"])
+
+    def test_summary_includes_proofs_beyond_display_limit(self):
+        hits = [f"C6 sample{i} bot identity" for i in range(10)]
+        with patch.object(scan, "check_commit_metadata", return_value=hits), patch.object(
+                scan, "_check_future_vs_server", return_value=["C17 sample future committer date"]), patch.object(
+                scan, "check_content_epochs", return_value=(["C8 sample lockfile"], [])):
+            result = Round21Tests().scan_topic("exact")
+        self.assertEqual(len(result["contradictions"]), 10)
+        self.assertEqual(result["claims"], ["A", "B", "C"])
+        self.assertTrue(result["proof_summary"].startswith("Proof concerns: the work"))
+        self.assertIn("forward clock", result["proof_summary"])
+
+    def test_history_only_and_no_proof(self):
+        result = Round21Tests().scan_topic("exact")
+        self.assertEqual(result["claims"], ["C"])
+        self.assertIn("history GitHub served", result["proof_summary"])
+        with patch.object(scan, "api", return_value=None):
+            unreadable = scan.scan("test/missing")
+        for result in (unreadable, Round21Tests().scan_topic("unmodified")):
+            self.assertEqual(result["claims"], [])
+            self.assertIsNone(result["proof_summary"])
+
+
 class Round23Tests(unittest.TestCase):
     def anchored_scan(self, date, *, private_field=None, path="README.md", body="sample project"):
         commit = _commit("a" * 40, date)
@@ -2828,6 +2895,7 @@ if __name__ == "__main__":
     args, rest = ap.parse_known_args()
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(Round24Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round23Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round21Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round20Tests))

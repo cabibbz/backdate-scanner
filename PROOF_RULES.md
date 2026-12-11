@@ -122,8 +122,11 @@ Every bug found on 2026-12-09 fits one of these. Check new rules against all fiv
    reads 1,574 -> 1,750. Repro: `claude_probe/decoy_cap_check.py`.
 4. ~~Existed-by bounds from a recorded descendant~~ and ~~per-SHA fork provenance~~: done in round 6.
 5. Codex round 3 #12: C16 should compare the committer date against the matching signer's key.
-6. Object rules (C1, C7, C17, C18 rule 1) should report "commit object created after its claimed date"
-   rather than implying the work was backdated.
+6. ~~Object rules should report what they disprove~~ **done in Codex round 24**: every proof line ends with its claim
+   type, `[A: the work]` (C8, C10, C12, C15, C19 action tags), `[B: the commit object]` (C6, C7, C17, C18 rule 1) or
+   `[C: the history GitHub served]` (B1, B2, B3 and their -AUTH forms); the result gains `claims` and a `proof_summary`
+   naming the strongest claim. C17 says it shows a forward clock, not backdating.
+
 7. ~~Preserved-copy exemption on the blob/normalized paths~~ **fixed in Codex round 18** (`8d3920868760`; was: a
    perturbed twin borrowing an earlier commit's message and both dates was skipped as that commit's "preserved copy").
    Matching metadata now only names a possible original; the copy is exempt only if its content is closer to that original
@@ -189,3 +192,12 @@ gone: every date-qualified candidate is compared, extra files are allowed, and *
 (zero missing files, so a twin with one file deleted or really edited is not proved; a partial match can also describe an
 honest derivative). Git-backed checks: `claude_probe/n6_git_content_check.py`. Without git, the REST fallback keeps the
 old limits (`open_probe/n6_shape_variant.py`, `open_probe/n6_decoy_variant.py` run that path).
+
+### First confirmed catch in the wild (Codex round 24)
+
+`dev-sas002/cedx-agent` (created 2026-11) is `CONTRADICTED` with claim A: a commit dated 2023-03-09 pins `pypdf==7.0.0`
+(published 2026-11-06) and uses `python:3.12-slim` (first pullable digest 2023-10-03); its tests use GPT-4o mini (July
+2024). `remotecraftr/TradeGPT` is backdated the same way (its 2020-10 snapshot holds `python:3.10-slim`, first pullable
+2021-10, and a README matching a 2025 fork), but the scan only reaches `UNSUPPORTED`: content checks sample the head, the
+oldest commit and two interior snapshots, and none was `192de867`. **Open (recall):** content checks should also cover the
+snapshots of commits that B7 found delivered late. Evidence: `codex_probe/round24/REPORT.md`.

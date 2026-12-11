@@ -4009,8 +4009,55 @@ def _content_targets(head, oldest, sample):
     return targets
 
 
+_PROOF_CLAIM = {
+    "C8": "A", "C10": "A", "C12": "A", "C15": "A", "C19": "A",
+    "C6": "B", "C7": "B", "C17": "B", "C18": "B",
+    "B1": "C", "B1-AUTH": "C", "B2": "C", "B2-AUTH": "C", "B3": "C", "B3-AUTH": "C",
+}
+_CLAIM_SUBJECT = {"A": "the work", "B": "the commit object", "C": "the history GitHub served"}
+_CLAIM_DETAIL = {
+    "A": "the snapshot contains content that postdates its claimed date",
+    "B": "the recorded date conflicts with evidence about this object",
+    "C": "GitHub previously served the same tree and message with later dates",
+}
+
+
+def _label_proofs(out):
+    # Classify all distinct proofs before applying the report's ten-line limit.
+    proofs = list(dict.fromkeys(out["contradictions"]))
+    rules = {line.partition(" ")[0] for line in proofs}
+    # A rule missing from the table must never crash a scan: report it, leave its line unlabeled.
+    unknown = sorted(rule for rule in rules if rule not in _PROOF_CLAIM)
+    if unknown:
+        out["no_data"].append("proof claim type unclassified for rule(s): " + ", ".join(unknown))
+    established = {_PROOF_CLAIM[rule] for rule in rules if rule in _PROOF_CLAIM}
+    claims = [claim for claim in ("A", "B", "C") if claim in established]
+    out["claims"] = claims
+    if not claims:
+        out["contradictions"] = proofs[:10]
+        return
+    strongest = claims[0]
+    summary = f"Proof concerns: {_CLAIM_SUBJECT[strongest]} ({_CLAIM_DETAIL[strongest]})."
+    forward = "C17 shows a forward clock, not backdating."
+    if "C17" in rules:
+        summary += " " + forward
+    out["proof_summary"] = summary
+    labeled = []
+    for line in proofs[:10]:
+        rule = line.partition(" ")[0]
+        claim = _PROOF_CLAIM.get(rule)
+        if claim is None:
+            labeled.append(line)
+            continue
+        suffix = f" [{claim}: {_CLAIM_SUBJECT[claim]}]"
+        if rule == "C17":
+            suffix += " " + forward
+        labeled.append(line + suffix)
+    out["contradictions"] = labeled
+
+
 def scan(name, check_external=True, use_clone=False):
-    out = {"repo": name, "contradictions": [], "notes": [], "no_data": []}
+    out = {"repo": name, "contradictions": [], "claims": [], "proof_summary": None, "notes": [], "no_data": []}
     repo = api(f"/repos/{name}")
     if not repo:
         out["verdict"] = "NOT READABLE"
@@ -4277,8 +4324,7 @@ def scan(name, check_external=True, use_clone=False):
         out["contradictions"].extend(c_hits)
         out["notes"].extend(c_notes)
 
-    # Deduplicate contradictions while preserving order
-    out["contradictions"] = list(dict.fromkeys(out["contradictions"]))[:10]
+    _label_proofs(out)
 
     # ---- Anchors: independent server-clock sightings
     # Codex Finding #4: filter candidate GitHub-signed commits through GraphQL `wasSignedByGitHub`
@@ -4437,6 +4483,8 @@ def scan(name, check_external=True, use_clone=False):
 
 def print_report(r):
     print(f"\n=== {r['repo']}: {r['verdict']}")
+    if r.get("proof_summary"):
+        print("   ", r["proof_summary"])
     if "claimed_first" in r:
         print(
             f"    claims {r['claimed_first']} to {r['claimed_last']} | repo created {r['created']} | first outside record {r['first_sighting']}"
