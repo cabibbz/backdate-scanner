@@ -602,3 +602,24 @@ only b3 would change; corrected, the owner decided that a committer date moved t
 author date stays proof. Implemented in `_ReplacedHistory.exact_shifts` with message wording that says which date
 moved, plus `Round20Tests.test_committer_long_before_its_own_author_stays_proof` (fails on `4d7ed32c7505`). Both live lab
 tests pass as originally written.
+
+## Round 22 (Codex measured honest triggers of the remaining proof rules, 2026-12-11; no code change)
+
+Real honest repos accused by four rules: `wh0am3y3/hashify` (C1 only; the original commit is in GH Archive for
+2016-04-06 and its tree in Software Heritage, the identity was rewritten later), Firezone (C19: its own M1 runner was
+labelled `macos-14` in October 2023, before GitHub's hosted label), `dspinellis/unix-history-repo` (C14: a 1975 snapshot
+with a 2014 FreeBSD notice), and `FStelzer/signingtest` (C7: Git's SSH-signing contributor signing with his patch before
+Git 2.34). No honest hit for C8, C10, C12, C15; two C15 hits on repos created in 2026 with 2020-2023 commits stay
+unadjudicated. Codex recommended demoting nearly every rule. 1,217 GitHub requests. Report: `codex_probe/round22/REPORT.md`.
+
+## Round 23 (owner decision: targeted fixes, 2026-12-11)
+
+The owner chose targeted fixes over the strict version: C1 and C14 become notes that withhold `CORROBORATED`; C19 runner
+labels become notes (action tags stay proof); C7 and C18 rule 1 floors move to the first public signing patches
+(2021-07-05, 2011-10-06, one-day margin); C6 cutoffs to GitHub's account creation instants. `hashify` is now
+`UNSUPPORTED`, `signingtest` `CONSISTENT, NOT CONFIRMED`; replay of 118 repos and 91 controls unchanged; 159 requests.
+
+Supervisor (Claude): verified both live re-scans. Codex's update to `claude_probe/decoy_cap_check.py` expected
+`UNSUPPORTED` both with and without decoys, so it no longer tested decoy resistance (its evidence was a runner label, now
+a note). Switched its evidence to `uses: actions/checkout@v4`, which stays proof: without decoys the forger is
+`CONTRADICTED`, and the decoys still do not hide it.

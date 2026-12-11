@@ -101,6 +101,88 @@ class _RewriteFixture:
         return raw + hashlib.sha1(raw).digest()
 
 
+class Round23Tests(unittest.TestCase):
+    def anchored_scan(self, date, *, private_field=None, path="README.md", body="sample project"):
+        commit = _commit("a" * 40, date)
+        commit["commit"]["committer"]["name"] = "GitHub"
+        commit["commit"]["verification"] = {"verified": True}
+        if private_field:
+            commit["commit"][private_field]["email"] = "123+dev@users.noreply.github.com"
+
+        def api(route, headers=False, **kwargs):
+            value = []
+            if route == "/repos/test/anchored":
+                value = dict(created_at=date, default_branch="main", private=False, fork=False)
+            elif "/commits?" in route:
+                value = [commit]
+            elif "/git/trees/" in route:
+                value = {"tree": [dict(path=path, type="blob", sha="blob", size=len(body))]}
+            elif "/git/blobs/" in route:
+                value = {"content": base64.b64encode(body.encode()).decode()}
+            return (value, {}) if headers else value
+
+        with patch.object(scan, "api", api), patch.object(
+            scan, "_verify_github_signed_graphql", return_value=({commit["sha"]}, set(), set())
+        ):
+            return scan.scan("test/anchored", check_external=False)
+
+    def test_privacy_identity_withholds_corroboration(self):
+        date = "2016-06-01T00:00:00Z"
+        self.assertEqual(self.anchored_scan(date)["verdict"], "CORROBORATED")
+        for field in ("author", "committer"):
+            with self.subTest(field=field):
+                r = self.anchored_scan(date, private_field=field)
+                self.assertEqual(r["contradictions"], [])
+                self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED")
+                self.assertTrue(any(n.startswith("C1 ") and field in n and "privacy" in n for n in r["notes"]))
+
+    def test_copyright_year_withholds_corroboration(self):
+        r = self.anchored_scan("2020-01-01T00:00:00Z", path="LICENSE", body="Copyright (c) 2024 Example")
+        self.assertEqual(r["contradictions"], [])
+        self.assertEqual(r["verdict"], "CONSISTENT, NOT CONFIRMED")
+        self.assertTrue(any(n.startswith("C14 ") and "2024" in n for n in r["notes"]))
+
+    def test_runner_label_allows_corroboration(self):
+        r = self.anchored_scan("2021-09-01T00:00:00Z", path=".github/workflows/ci.yml",
+                               body="jobs:\n  test:\n    runs-on: macos-14")
+        self.assertEqual(r["verdict"], "CORROBORATED")
+        self.assertTrue(any(n.startswith("C19 ") and "macos-14" in n for n in r["notes"]))
+
+    def test_action_version_proves_even_with_runner_note(self):
+        r = self.anchored_scan("2021-09-01T00:00:00Z", path=".github/workflows/ci.yml",
+                               body="runs-on: macos-14\nsteps:\n  - uses: actions/checkout@v4")
+        self.assertEqual(r["verdict"], "CONTRADICTED")
+        self.assertTrue(any(h.startswith("C19 ") and "checkout@v4" in h for h in r["contradictions"]))
+        self.assertTrue(any(n.startswith("C19 ") and "macos-14" in n for n in r["notes"]))
+
+    def test_pre_release_signing(self):
+        for marker, code, preview, early, boundary in [
+            ("SSH", "C7", "2021-08-30", "2016-01-01", "2021-07-04"),
+            ("PGP", "C18", "2011-11-13", "2010-01-01", "2011-10-05"),
+        ]:
+            cutoff = scan.iso_ts(boundary)
+            for stamp, expected in [(scan.iso_ts(preview), False), (scan.iso_ts(early), True),
+                                    (cutoff, False), (cutoff - 1, True)]:
+                date = dt.datetime.fromtimestamp(stamp, dt.timezone.utc).isoformat()
+                with self.subTest(marker=marker, date=date):
+                    c = _commit("a" * 40, date)
+                    c["commit"]["verification"]["signature"] = f"-----BEGIN {marker} SIGNATURE-----"
+                    self.assertEqual(any(h.startswith(code + " ") for h in scan.check_commit_metadata(c)), expected)
+
+    def test_bot_account_creation_instant(self):
+        for bot, cutoff in [
+            ("dependabot-preview[bot]", "2017-04-21T12:03:36Z"),
+            ("github-actions[bot]", "2018-07-30T09:30:16Z"),
+            ("dependabot[bot]", "2019-04-16T22:34:25Z"),
+        ]:
+            for seconds in (-1, 0, 1):
+                with self.subTest(bot=bot, seconds=seconds):
+                    date = dt.datetime.fromtimestamp(scan.ts(cutoff) + seconds, dt.timezone.utc).isoformat()
+                    c = _commit("a" * 40, date)
+                    c["commit"]["author"]["name"] = bot
+                    self.assertEqual(bool(scan.check_commit_metadata(c)), seconds < 0)
+
+
 class Round21Tests(unittest.TestCase):
     def scan_topic(self, case):
         # The first main commit arrived contemporaneously. Only the topic ref is
@@ -1013,8 +1095,9 @@ class ContentSelectionTests(unittest.TestCase):
     def test_duplicate_workflows_leave_room_for_distinct_evidence(self):
         files = [(f".github/workflows/a{i:02}.yml", "name: ordinary job") for i in range(20)]
         files.append((".github/workflows/z.yml", "runs-on: ubuntu-24.04"))
-        hits, _, reads = self.check(files)
-        self.assertTrue(any(h.startswith("C19") for h in hits))
+        hits, notes, reads = self.check(files)
+        self.assertFalse(any(h.startswith("C19") for h in hits))
+        self.assertTrue(any(n.startswith("C19") for n in notes))
         self.assertEqual(len(reads), 2)
 
     def test_same_blob_across_paths_and_classes_keeps_path_rules(self):
@@ -1043,9 +1126,10 @@ class ContentSelectionTests(unittest.TestCase):
         files.append(("z/Cargo.lock", "version = 4"))
         files.extend((f".github/workflows/{i}.yml", f"name: ordinary job {i}") for i in range(80))
         files.append((".github/workflows/z.yml", "#" * 300 + "\nruns-on: ubuntu-24.04"))
-        findings, _, _ = self.check(files)
+        findings, notes, _ = self.check(files)
         self.assertTrue(any("Cargo.lock format v4" in h for h in findings))
-        self.assertTrue(any(h.startswith("C19") for h in findings))
+        self.assertFalse(any(h.startswith("C19") for h in findings))
+        self.assertTrue(any(n.startswith("C19") for n in notes))
 
     def test_tree_budget_and_shared_cache(self):
         files = []
@@ -1150,9 +1234,11 @@ class UnitTests(unittest.TestCase):
                 "verification": {"signature": "-----BEGIN SSH SIGNATURE-----\nabc\n-----END SSH SIGNATURE-----"},
             },
         }
-        hits = scan.check_commit_metadata(fake)
+        notes = []
+        hits = scan.check_commit_metadata(fake, notes=notes)
         codes = {h.split()[0] for h in hits}
-        self.assertEqual(codes, {"C1", "C6", "C7"})
+        self.assertEqual(codes, {"C6", "C7"})
+        self.assertTrue(any(n.startswith("C1 ") for n in notes))
 
     def test_collapse_force_push_chains(self):
         events = [
@@ -1202,7 +1288,7 @@ class UnitTests(unittest.TestCase):
         self.assertFalse(any(h.startswith("C18 ") for h in hits), hits)
         self.assertTrue(any(n.startswith("C18 ") and "2026-12-09" in n for n in late_notes), late_notes)
 
-        # Must-fire: PGP signature claimed before Git 1.7.9 added gpgsig (2012-01-27)
+        # Must-fire: PGP commit signature claimed well before the public signing patch.
         pre_git_sig = {
             "sha": "b" * 40,
             "commit": {
@@ -1212,7 +1298,7 @@ class UnitTests(unittest.TestCase):
             },
         }
         hits_pre = scan.check_commit_metadata(pre_git_sig)
-        self.assertTrue(any(h.startswith("C18 ") and "2012-01-27" in h for h in hits_pre), hits_pre)
+        self.assertTrue(any(h.startswith("C18 ") and "2011-10-06" in h for h in hits_pre), hits_pre)
 
         # Must-not-fire: honest commit signed within seconds of committer date (even if author date is 2018!)
         ok_c = {
@@ -2697,7 +2783,7 @@ class LiveRegressionTests(unittest.TestCase):
         joined = "\n".join(r["contradictions"])
         self.assertIn("B1-AUTH ", joined)
         self.assertIn("B1 ", joined)
-        self.assertIn("C1 [old_branch]", joined)
+        self.assertIn("C1 [old_branch]", "\n".join(r["notes"]))
 
     def test_bypass3_perturb_orphan_blob(self):
         r = scan.scan("cabibbz/backdate-lab-b3-perturb", check_external=False)
@@ -2720,7 +2806,7 @@ class LiveRegressionTests(unittest.TestCase):
         self.assertEqual(r["verdict"], "CONTRADICTED")
         self.assertEqual(r["commits_sampled"], 211)
         joined = "\n".join(r["contradictions"])
-        self.assertIn("C1 ", joined)
+        self.assertIn("C1 ", "\n".join(r["notes"]))
         self.assertIn("C6 ", joined)
 
     def test_controls_zero_false_positives(self):
@@ -2742,6 +2828,7 @@ if __name__ == "__main__":
     args, rest = ap.parse_known_args()
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(Round23Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round21Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round20Tests))
     suite.addTests(loader.loadTestsFromTestCase(Round19Tests))

@@ -5,8 +5,8 @@
 old committer date but creates the signature now. resign_signature.asc is a real OpenPGP signature created
 2026-12-09 by a throwaway key (deleted), paired here with a 2024-03-02 committer date: exactly what such a
 commit looks like to the scanner. A signature made after the commit date is not proof of backdating, so the
-"signature created > 2 days after committer date" rule belongs in notes, not contradictions. (The rule that a
-PGP signature cannot predate Git 1.7.9, 2012-01-27, can stay as proof.)
+"signature created > 2 days after committer date" rule belongs in notes, not contradictions. The separate
+PGP epoch rule checks the first public Git signing patch, dated 2011-10-06 UTC, with a one-day margin.
 """
 import os, sys
 here = os.path.dirname(os.path.abspath(__file__))

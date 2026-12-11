@@ -11,14 +11,15 @@ Git commit dates are written by whoever makes the commit, so any date can be fak
 
 ## Status (2026-12-11)
 
-- `scan.py` sha256 prefix `2539cc3757d5`.
-- `test_scan.py`: 119 tests (111 offline, 8 live). All 119 pass.
+- `scan.py` sha256 prefix `36f6ca4e285f`.
+- `test_scan.py`: 125 tests (117 offline, 8 live). All 125 pass.
   - The offline suite (`python test_scan.py --unit-only`) also runs every script in `claude_probe/` and requires each one to exit 0.
   - The 8 live tests scan the author's specimen and lab repos, which are private, so the live tests pass only with the author's token.
 - Measured on 118 public repos chosen to be hard for it (Codex rounds 10 to 13): 0 false accusations (0 of 40 on a uniform random control, 0 to 8.81% at 95%).
 - Known open items are ranked under "Still open" in `PROOF_RULES.md`. The main ones:
   - Renamed default branches: 17 of 28 honest renamed repos are still `UNSUPPORTED` (was 26), mostly old branches with very long logs or records that GitHub no longer serves.
   - **History rewrites (owner decision, 2026-12-11):** a rewrite is proof only when an exact copy (same tree and same message) moved its author date back, or moved its committer date to more than a day before its own author date. A match on content alone (B1-BLOB, B1-NORM, deep and dangling matches) is a note that withholds `CORROBORATED`, never proof: a replaced history only shows when content was pushed, so restoring older, never-pushed history or copied files looks the same. Undoing a rebase (committer dates restored, author dates unchanged) is a note too.
+  - **Metadata and text rules (owner decision after Codex round 22):** a GitHub no-reply address on pre-2017 commits (C1) and a license year (C14) are notes that withhold `CORROBORATED`, because privacy email rewrites and license edits across history are honest; CI runner labels (C19) are notes, since a self-hosted runner can carry any name. Signature floors (C7, C18) use the first public Git patches, and bot cutoffs (C6) GitHub's account creation times.
   - Remaining honest look-alike for the exact-copy proof: restoring never-pushed originals after a rewrite that reset **author** dates. Rare, and documented in `PROOF_RULES.md`.
   - Without git, the content notes rest on a REST fallback that compares at most 12 files (`open_probe/n6_shape_variant.py`, `open_probe/n6_decoy_variant.py`).
   - Content checks read a budget of distinct files per tree (24 manifests, 12 workflows, 20 Python, 32 text), chosen with a per-run secret key so decoys cannot be placed ahead of real evidence. Many distinct decoys in the same family still dilute coverage; the scan reports `read N of M` with the key to reproduce the run (`BDSCAN_SAMPLE_KEY`).
@@ -30,7 +31,7 @@ Git commit dates are written by whoever makes the commit, so any date can be fak
 - `PROOF_RULES.md`: ledger of every rule that can produce `CONTRADICTED`, the recurring bug patterns behind past false accusations and evasions, and the ranked open items.
 - `BYPASS_ANALYSIS.md`: adversarial bypasses (`N1` to `N18`), how each was tested, and its current status.
 - `DETECTION_LIMITS.md`: chronology of the outside clocks and what can and cannot be proven for each era.
-- `CODEX_REVIEW.md`: twenty-one rounds of independent review by a Codex agent, with supervisor notes. Its evidence links into `codex_probe/` and the `C:/Users/...` paths point to raw data that is kept local and not published (API dumps about third-party repos and about 1.2 GB of git mirrors).
+- `CODEX_REVIEW.md`: twenty-three rounds of independent review by a Codex agent, with supervisor notes. Its evidence links into `codex_probe/` and the `C:/Users/...` paths point to raw data that is kept local and not published (API dumps about third-party repos and about 1.2 GB of git mirrors).
 - `FORK_PROVENANCE.md`: the fork false-positive class and its fix.
 - `claude_probe/`: runnable attack and false-accusation reproductions. Each exits 0 when the scanner handles its case.
 - `open_probe/`: known evasions still open; each exits 1 until fixed (not run by the suite).

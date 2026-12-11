@@ -45,11 +45,17 @@ DAY = 86400
 NOREPLY_ID = re.compile(r"^\d+\+[^@]+@users\.noreply\.github\.com$", re.I)
 NOREPLY_ID_START = dt.datetime(2017, 7, 18, tzinfo=dt.timezone.utc).timestamp()
 BOTS = {
-    "dependabot[bot]": "2019-04-16",
-    "github-actions[bot]": "2018-07-30",
-    "dependabot-preview[bot]": "2017-05-01",
+    # GitHub REST /users/{login}.created_at, in UTC.
+    "dependabot[bot]": "2019-04-16T22:34:25Z",
+    "github-actions[bot]": "2018-07-30T09:30:16Z",
+    "dependabot-preview[bot]": "2017-04-21T12:03:36Z",
 }
-SSH_SIG_START = dt.datetime(2021, 11, 15, tzinfo=dt.timezone.utc).timestamp()
+# Earliest public upstream signing patches located (UTC calendar dates). Allow a
+# further day before midnight UTC for author preparation and timezone differences.
+# https://github.com/git/git/pull/1041 (opened July 5, posted to the list July 6)
+SSH_SIGNING_PATCH = "2021-07-05"
+# https://public-inbox.org/git/7vaa9f3pk8.fsf@alter.siamese.dyndns.org/
+PGP_SIGNING_PATCH = "2011-10-06"
 ACTIVITY_LOG_START = dt.datetime(2023, 3, 7, tzinfo=dt.timezone.utc).timestamp()
 
 # Format & lockfile birth epochs: (path_predicate, epoch_iso, label)
@@ -429,6 +435,8 @@ GH_ACTIONS_EPOCHS = [
     (re.compile(r"uses:\s*actions/setup-node@v4\b", re.I), "2023-10-18", "actions/setup-node@v4"),
     (re.compile(r"uses:\s*actions/upload-artifact@v4\b", re.I), "2023-12-14", "actions/upload-artifact@v4"),
     (re.compile(r"uses:\s*astral-sh/setup-uv@", re.I), "2024-08-01", "astral-sh/setup-uv"),
+]
+GH_RUNNER_EPOCHS = [
     (re.compile(r"runs-on:\s*['\"]?ubuntu-24\.04\b", re.I), "2024-04-25", "runner ubuntu-24.04"),
     (re.compile(r"runs-on:\s*['\"]?ubuntu-22\.04\b", re.I), "2022-04-21", "runner ubuntu-22.04"),
     (re.compile(r"runs-on:\s*['\"]?macos-14\b", re.I), "2024-01-30", "runner macos-14"),
@@ -479,8 +487,8 @@ def check_lockfile_format_epochs(path, text, commit_ts):
     return [(floor, label) for floor, label in formats if commit_ts < iso_ts(floor)]
 
 
-def check_workflow_epochs(path, text, claim_ts):
-    """C19: Check .github/workflows/*.yml for official action major tags and runners released after claim_ts."""
+def check_workflow_epochs(path, text, claim_ts, *, runner_notes=None):
+    """Return C19 action findings and optionally collect self-hostable runner labels."""
     hits = []
     if not (path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml"))):
         return hits
@@ -488,6 +496,12 @@ def check_workflow_epochs(path, text, claim_ts):
         if rx.search(text) and claim_ts < iso_ts(ep_iso) - 30 * DAY:
             hits.append(("C19", ep_iso, f"workflow {path} uses {label} (released {ep_iso})"))
             break
+    if runner_notes is not None:
+        for rx, ep_iso, label in GH_RUNNER_EPOCHS:
+            if rx.search(text) and claim_ts < iso_ts(ep_iso) - 30 * DAY:
+                runner_notes.append(f"workflow {path} references {label} before hosted availability "
+                                    f"({ep_iso}). Self-hosted runners can use this label.")
+                break
     return hits
 
 
@@ -597,12 +611,13 @@ def check_commit_metadata(c, branch_label=None, notes=None):
     for who in ("author", "committer"):
         email = c["commit"][who].get("email") or ""
         wdate = ts(c["commit"][who]["date"])
-        if NOREPLY_ID.match(email) and wdate < NOREPLY_ID_START:
-            hits.append(
-                f"C1 {prefix}{c['sha'][:10]} {who} dated {day(wdate)} uses ID-based noreply address (began 2017-07-18)"
+        if notes is not None and NOREPLY_ID.match(email) and wdate < NOREPLY_ID_START:
+            notes.append(
+                f"C1 {prefix}{c['sha'][:10]} {who} dated {day(wdate)}: identity written after 2017-07-18 "
+                "(ID-based noreply address); consistent with a later privacy email rewrite"
             )
         bot = c["commit"][who].get("name") or ""
-        if bot in BOTS and wdate < iso_ts(BOTS[bot]):
+        if bot in BOTS and wdate < ts(BOTS[bot]):
             hits.append(
                 f"C6 {prefix}{c['sha'][:10]} {who} dated {day(wdate)} is by {bot} (created {BOTS[bot]})"
             )
@@ -611,18 +626,19 @@ def check_commit_metadata(c, branch_label=None, notes=None):
     # Codex Finding #2: Compare SSH signature against COMMITTER date (`cd`), NOT `earliest` (`min(ad, cd)`),
     # because maintainers routinely sign & land older contributor PR commits years later (e.g. OpenSSH PR #262:
     # author_date=2021-09-01, committer_date=2024-07-20, signed at commit time in 2024!).
-    if "BEGIN SSH SIGNATURE" in sig and cd < SSH_SIG_START - DAY:
+    if "BEGIN SSH SIGNATURE" in sig and cd < iso_ts(SSH_SIGNING_PATCH) - DAY:
         hits.append(
-            f"C7 {prefix}{c['sha'][:10]} committer dated {day(cd)} carries an SSH commit signature (Git 2.34 added SSH signing 2021-11-15)"
+            f"C7 {prefix}{c['sha'][:10]} committer dated {day(cd)} carries an SSH commit signature "
+            f"before the public Git signing patch ({SSH_SIGNING_PATCH})"
         )
     # C18: OpenPGP v4 signature creation timestamp vs committer date!
     # A backdater who runs `GIT_COMMITTER_DATE=2018-01-01 git commit -S` without `--faked-system-time`
     # stamps 2026 inside the OpenPGP signature packet while claiming 2018 on the commit object!
-    # Also catches GPG signing before Git 1.7.9 added `gpgsig` (2012-01-27).
     if "BEGIN PGP SIGNATURE" in sig:
-        if cd < iso_ts("2012-01-27") - DAY:
+        if cd < iso_ts(PGP_SIGNING_PATCH) - DAY:
             hits.append(
-                f"C18 {prefix}{c['sha'][:10]} committer dated {day(cd)} carries a PGP commit signature (Git 1.7.9 added gpgsig 2012-01-27)"
+                f"C18 {prefix}{c['sha'][:10]} committer dated {day(cd)} carries a PGP commit signature "
+                f"before the public Git signing patch ({PGP_SIGNING_PATCH})"
             )
         else:
             pgp_ctime = parse_pgp_sig_ctime(sig)
@@ -2844,8 +2860,10 @@ def check_content_epochs(name, commit_obj, check_external=True, *, no_data=None,
 
     # 2b. GitHub Actions workflow action/runner epochs (C19, zero external calls)
     for wf, text in covered("workflows"):
-        for code, ep_iso, detail in check_workflow_epochs(wf["path"], text, claim_ts):
+        runner_notes = []
+        for code, ep_iso, detail in check_workflow_epochs(wf["path"], text, claim_ts, runner_notes=runner_notes):
             contradictions.append(f"{code} {sha[:10]} dated {day(claim_ts)} {detail}")
+        notes.extend(f"C19 {sha[:10]} dated {day(claim_ts)} {detail}" for detail in runner_notes)
 
     if check_external and dep_candidates:
         # Spread lookups across the list (first few + last few + middle) so large lockfiles are well-sampled
@@ -2888,6 +2906,8 @@ def check_content_epochs(name, commit_obj, check_external=True, *, no_data=None,
                 notes.append(f"{message} (test, fixture or example)")
             elif code == "C13":
                 notes.append(f"{message} (unverified CVE reference)")
+            elif code == "C14":
+                notes.append(f"{message} (the license notice may have been added in a later rewrite)")
             else:
                 contradictions.append(message)
             if len(contradictions) >= 16:
@@ -4237,7 +4257,6 @@ def scan(name, check_external=True, use_clone=False):
         out["notes"].extend(b3_notes)
 
     stale_arrival_detected = bool(stale_note)
-    corroboration_capped = bool(b7_cap_note or content_notes)
     if stale_note:
         out["notes"].append(stale_note)
 
@@ -4382,6 +4401,8 @@ def scan(name, check_external=True, use_clone=False):
     would_corroborate = bool(
         anchors and max(repo_gap, fork_gap) <= 1.0 and -DAY <= (anchors[0] - claimed_first) <= 30 * DAY
     )
+    metadata_or_license_cap = any(n.startswith(("C1 ", "C14 ")) for n in out["notes"])
+    corroboration_capped = bool(b7_cap_note or content_notes or metadata_or_license_cap)
     if out["contradictions"]:
         out["verdict"] = "CONTRADICTED"
     elif gap > 30 or fork_gap > 30 or stale_arrival_detected:
@@ -4401,6 +4422,8 @@ def scan(name, check_external=True, use_clone=False):
         # CORROBORATED, and keep the repo-gap explanation whenever repo_gap > 1.0.
         if would_corroborate and b7_cap_note:
             out["notes"].append(b7_cap_note)
+        if would_corroborate and metadata_or_license_cap:
+            out["notes"].append("Corroboration withheld because sampled identity or license metadata postdates its claimed date.")
         if repo_gap > 1.0:
             out["notes"].append(
                 f"oldest claimed date ({day(claimed_first)}) precedes {day(pre_repo_floor)} (earliest repo that could hold it) by {repo_gap:.0f} days; GitHub-signed commits created later cannot corroborate pre-repo dates"
